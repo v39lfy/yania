@@ -1,1 +1,28 @@
+# Rust / Cargo
 /target
+**/*.rs.bk
+
+# Yania local runtime data & config
+.yania/
+config.toml
+*.db
+*.db-wal
+*.db-shm
+lancedb/
+.fastembed_cache/
+
+# macOS / Windows OS files
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs & temporary files
+*.log
