@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX Toolset v5 installer definition for Yania (native Win32 desktop app).
+
+  Built by .github/workflows/release.yml with:
+    wix build build/yania.wxs `
+      -ext WixToolset.UI.wixext -arch x64 `
+      -d ProductVersion=<major.minor.patch> `
+      -d BinaryPath=<path to yania.exe> -d ConfigPath=config.example.toml `
+      -d RunDocPath=RUN.md -d IconPath=assets/yania.ico `
+      -d LicenseRtf=build/license.rtf -o dist/yania-<version>-windows-x86_64.msi
+
+  Installer facts:
+    * Default install directory: C:\Program Files\Yania (ProgramFiles64Folder).
+    * Start menu shortcut: Start > All Programs > Yania > Yania.
+    * Per-machine install; MajorUpgrade allows clean in-place upgrades and uninstall
+      removes the files, the shortcut, and the empty start-menu folder.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Yania"
+           Manufacturer="Yania"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="8E7C2A14-5B3D-4F6A-9C81-2D0E7B4F3A19"
+           Scope="perMachine"
+           InstallerVersion="500">
+
+    <!-- Same UpgradeCode across versions; deny downgrades, replace older installs. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Yania is already installed." />
+
+    <!-- Embed the CAB so the installer ships as one self-contained .msi. -->
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Application icon for Add/Remove Programs and the Start menu shortcut. -->
+    <Icon Id="YaniaIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="YaniaIcon" />
+
+    <!-- Default install directory: C:\Program Files\Yania -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Yania" />
+    </StandardDirectory>
+
+    <!-- Start menu folder: Start > All Programs > Yania -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Yania" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="Yania" Level="1">
+      <ComponentGroupRef Id="MainComponents" />
+      <ComponentGroupRef Id="StartMenuComponents" />
+    </Feature>
+
+    <!-- Install-directory wizard: users can click Next for the default directory or
+         browse to change it. The license page uses the bundled MIT license RTF. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+  </Package>
+
+  <Fragment>
+    <!-- Program files: the executable plus the shipped example config and guide. -->
+    <ComponentGroup Id="MainComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <File Id="YaniaExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+      </Component>
+      <Component Id="ConfigExample" Guid="*">
+        <File Id="ConfigExampleToml" Source="$(var.ConfigPath)" KeyPath="yes" />
+      </Component>
+      <Component Id="RunDoc" Guid="*">
+        <File Id="RunDocMd" Source="$(var.RunDocPath)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Start menu shortcut. ICE38/ICE43/ICE64: the component carries an HKCU
+         registry key path and removes its folder on uninstall. -->
+    <ComponentGroup Id="StartMenuComponents" Directory="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcut" Guid="*">
+        <Shortcut Id="YaniaStartMenuShortcut"
+                  Name="Yania"
+                  Description="Native desktop Markdown knowledge base and MCP server"
+                  Target="[INSTALLFOLDER]yania.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="YaniaIcon" />
+        <RemoveFolder Id="CleanUpStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\Yania" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+</Wix>

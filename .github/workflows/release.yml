@@ -29,7 +29,7 @@ jobs:
             target: aarch64-apple-darwin
             platform: macos
             features: ''
-            zip-suffix: macos-arm64
+            artifact-suffix: macos-arm64
           - name: macos-x86_64
             runner: macos-latest
             target: x86_64-apple-darwin
@@ -39,13 +39,13 @@ jobs:
             # instead so the Intel build can use a remote OpenAI-compatible /v1/embeddings
             # service; without any embedder, opening a real workspace errors out.
             features: '--no-default-features --features remote-embedder'
-            zip-suffix: macos-x86_64
+            artifact-suffix: macos-x86_64
           - name: windows-x86_64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows
             features: ''
-            zip-suffix: windows-x86_64
+            artifact-suffix: windows-x86_64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -80,24 +80,44 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
 
-      - name: Package macOS app bundle
+      - name: Package macOS app bundle as DMG
         if: ${{ matrix.platform == 'macos' }}
-        run: bash .github/scripts/package-macos-app.sh "${{ steps.version.outputs.version }}" "target/${{ matrix.target }}/release/yania" "yania-${{ steps.version.outputs.version }}-${{ matrix.zip-suffix }}.zip"
+        run: bash .github/scripts/package-macos-app.sh "${{ steps.version.outputs.version }}" "target/${{ matrix.target }}/release/yania" "yania-${{ steps.version.outputs.version }}-${{ matrix.artifact-suffix }}.dmg"
 
-      - name: Package Windows zip
+      - name: Package Windows MSI
         if: ${{ matrix.platform == 'windows' }}
         shell: pwsh
         run: |
+          $version = "${{ steps.version.outputs.version }}"
+          # Windows Installer requires a purely numeric Major.Minor.Patch version;
+          # strip any prerelease suffix (e.g. 0.1.0-rc.1 -> 0.1.0) for the MSI only.
+          $msiVersion = ($version -split '-')[0]
+
+          # WiX v5 via the runner's dotnet SDK. `dotnet tool update` is idempotent:
+          # it installs the tool when absent and pins an existing install to 5.0.2.
+          dotnet tool update --global wix --version 5.0.2
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/yania.exe" -Destination "dist/yania.exe"
-          Copy-Item "config.example.toml", "RUN.md" -Destination "dist/"
-          Compress-Archive -Path "dist/yania.exe", "dist/config.example.toml", "dist/RUN.md" -DestinationPath "dist/yania-${{ steps.version.outputs.version }}-${{ matrix.zip-suffix }}.zip" -Force
+          wix build build/yania.wxs `
+            -ext WixToolset.UI.wixext `
+            -arch x64 `
+            -d ProductVersion=$msiVersion `
+            -d BinaryPath="target/${{ matrix.target }}/release/yania.exe" `
+            -d ConfigPath="config.example.toml" `
+            -d RunDocPath="RUN.md" `
+            -d IconPath="assets/yania.ico" `
+            -d LicenseRtf="build/license.rtf" `
+            -o "dist/yania-$version-windows-x86_64.msi"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: dist/*.zip
+          path: |
+            dist/*.dmg
+            dist/*.msi
           if-no-files-found: error
           retention-days: 30
 
@@ -121,7 +141,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum *.zip > SHA256SUMS.txt
+          sha256sum *.dmg *.msi > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Detect prerelease tag
@@ -139,7 +159,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*.zip
+            dist/*.dmg
+            dist/*.msi
             dist/SHA256SUMS.txt
           generate_release_notes: true
           prerelease: ${{ steps.tag.outputs.prerelease }}

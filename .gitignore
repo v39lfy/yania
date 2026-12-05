@@ -5,6 +5,7 @@
 # Release packaging output
 /dist
 /Yania.app
+/dmg-staging
 
 # Yania local runtime data & config
 .yania/

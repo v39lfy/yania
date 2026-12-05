@@ -279,6 +279,12 @@ The app is not sandboxed in development. If distributing through the App Store, 
 entitlement and user-selected read/write access for the knowledge-base folder. A universal binary
 can be produced with `rustup target add aarch64-apple-darwin x86_64-apple-darwin` and `lipo`.
 
+For release builds, `.github/scripts/package-macos-app.sh <version> <binary-path> <dmg-name>`
+wraps the ad-hoc-signed `Yania.app` in a compressed read-only `.dmg`. It stages a clean
+`dmg-staging/` directory containing the app plus a symlink to `/Applications`, runs the native
+`hdiutil create -format UDZO`, and then deletes the staging directory. Opening the `.dmg` shows
+`Yania.app` next to the `Applications` shortcut, so installing is a simple drag and drop.
+
 ### Windows **【需在 Windows 真机验证】**
 
 ```powershell
@@ -287,9 +293,13 @@ copy target\release\yania.exe dist\
 ```
 
 The manifest is embedded by `build.rs` (`/MANIFEST:EMBED`), enabling Common Controls v6 and
-Per-Monitor V2 DPI. Ship `yania.exe` alone; the ONNX runtime is statically linked with the local
-embedder. For an installer, wrap the exe with WiX/Inno Setup and optionally register an “Open with
-Yania” file association. Code-sign the exe before distributing.
+Per-Monitor V2 DPI. The ONNX runtime is statically linked with the local embedder. The release MSI
+(`build/yania.wxs`, built with WiX Toolset v5) installs `yania.exe`, `config.example.toml`, and
+`RUN.md` into `C:\Program Files\Yania` by default, creates a
+`Start > All Programs > Yania > Yania` shortcut, lets the user browse to another directory in the
+install wizard, upgrades in place via `MajorUpgrade`, and removes the installed files, shortcut,
+and empty start-menu folder on uninstall. An “Open with Yania” file association can be added
+later. Code-sign the exe before distributing.
 
 ### Application icons
 
@@ -344,9 +354,9 @@ require anything on this development machine beyond `git`).
 
   | Leg | Runner | Target | Features | Notes |
   | --- | --- | --- | --- | --- |
-  | macOS Apple Silicon | `macos-latest` | `aarch64-apple-darwin` | default (`local-embedder`) | `.app` bundle (ad-hoc signed) |
-  | macOS Intel | `macos-latest` | `x86_64-apple-darwin` | `--no-default-features --features remote-embedder` | remote `/v1/embeddings` service instead of the embedded ONNX embedder (see note below); `.app` bundle |
-  | Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | default (`local-embedder`) | `.zip` |
+  | macOS Apple Silicon | `macos-latest` | `aarch64-apple-darwin` | default (`local-embedder`) | `.dmg` with ad-hoc-signed `Yania.app` and an `/Applications` shortcut |
+  | macOS Intel | `macos-latest` | `x86_64-apple-darwin` | `--no-default-features --features remote-embedder` | remote `/v1/embeddings` service instead of the embedded ONNX embedder (see note below); `.dmg` |
+  | Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | default (`local-embedder`) | `.msi` (WiX v5) installing to `C:\Program Files\Yania` with a Start menu shortcut |
 
   `ort-sys` (used by `fastembed`) ships no prebuilt `x86_64-apple-darwin` binaries — the
   `x64-osx` static link would require a from-source ONNX Runtime build. The macOS Intel bundle is
@@ -355,13 +365,13 @@ require anything on this development machine beyond `git`).
   and `[embedder].base_url`), so opening a real workspace still gets vector/hybrid search. A
   build with no embedder feature at all cannot open a workspace (`build_embedder` errors); this
   is why Intel ships with `remote-embedder` enabled. Everything else (packaging, signing,
-  zipping) is unchanged.
+  disk-image creation) is unchanged.
 
 - Artifacts produced (attached to the Release):
-  - `yania-<version>-macos-arm64.zip` — ad-hoc-signed `Yania.app` (see `.github/scripts/package-macos-app.sh`)
-  - `yania-<version>-macos-x86_64.zip` — same bundle, `remote-embedder` build
-  - `yania-<version>-windows-x86_64.zip` — `yania.exe` + `config.example.toml` + `RUN.md`
-  - `SHA256SUMS.txt` — checksums for every `.zip`
+  - `yania-<version>-macos-arm64.dmg` — ad-hoc-signed `Yania.app` plus an `/Applications` shortcut (see `.github/scripts/package-macos-app.sh`)
+  - `yania-<version>-macos-x86_64.dmg` — same disk image, `remote-embedder` build
+  - `yania-<version>-windows-x86_64.msi` — WiX v5 installer (`build/yania.wxs`) with `yania.exe` + `config.example.toml` + `RUN.md`, defaulting to `C:\Program Files\Yania`
+  - `SHA256SUMS.txt` — checksums for every `.dmg` and `.msi`
 
 ### Cutting a release
 
@@ -370,9 +380,10 @@ git tag v0.1.0           # pick a meaningful version (or v0.1.0-rc.1 for a prere
 git push origin v0.1.0
 ```
 
-The `Release` workflow then builds the three legs, attaches the zips and `SHA256SUMS.txt` to a
-GitHub Release, and generates release notes. **Prereleases:** if the tag contains a `-`
-(e.g. `v0.1.0-rc.1`, `v0.1.0-beta.1`), the Release is automatically marked as a prerelease.
+The `Release` workflow then builds the three legs, attaches the two `.dmg` images, the `.msi`
+installer and `SHA256SUMS.txt` to a GitHub Release, and generates release notes.
+**Prereleases:** if the tag contains a `-` (e.g. `v0.1.0-rc.1`, `v0.1.0-beta.1`), the Release is
+automatically marked as a prerelease.
 
 To try the workflow without publishing a Release, run it manually from the **Actions** tab
 (`Release` → **Run workflow**). It still builds and uploads the artifacts, but the `release`
@@ -385,7 +396,7 @@ job is skipped.
 shasum -a 256 -c SHA256SUMS.txt   # or: sha256sum -c SHA256SUMS.txt on Linux
 
 # Windows PowerShell
-Get-FileHash -Algorithm SHA256 -Path yania-<version>-windows-x86_64.zip
+Get-FileHash -Algorithm SHA256 -Path yania-<version>-windows-x86_64.msi
 ```
 
 Compare the hash against the line for that file in `SHA256SUMS.txt`.

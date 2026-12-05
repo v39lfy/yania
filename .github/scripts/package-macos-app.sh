@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Package a compiled `yania` binary as a macOS .app bundle and zip it.
+# Package a compiled `yania` binary as a macOS .app bundle inside a compressed .dmg.
 #
-# Usage: package-macos-app.sh <version> <binary-path> <zip-name>
+# Usage: package-macos-app.sh <version> <binary-path> <dmg-name>
 #   version       bundle version string (e.g. 0.1.0, or 0.1.0-rc.1)
 #   binary-path   path to the compiled `yania` executable
-#   zip-name      target zip name inside dist/
+#   dmg-name      target dmg name inside dist/
 set -euo pipefail
 
-version="${1:?usage: package-macos-app.sh <version> <binary-path> <zip-name>}"
-binary="${2:?usage: package-macos-app.sh <version> <binary-path> <zip-name>}"
-zip_name="${3:?usage: package-macos-app.sh <version> <binary-path> <zip-name>}"
+version="${1:?usage: package-macos-app.sh <version> <binary-path> <dmg-name>}"
+binary="${2:?usage: package-macos-app.sh <version> <binary-path> <dmg-name>}"
+dmg_name="${3:?usage: package-macos-app.sh <version> <binary-path> <dmg-name>}"
 
 if [[ ! -f "$binary" ]]; then
     echo "error: binary not found: $binary" >&2
@@ -23,7 +23,7 @@ if [[ ! -f "$icon" ]]; then
 fi
 
 # Clean previous artifacts so a failed partial run cannot linger in dist/.
-rm -rf Yania.app dist
+rm -rf Yania.app dist dmg-staging
 mkdir -p Yania.app/Contents/MacOS Yania.app/Contents/Resources dist
 cp "$binary" Yania.app/Contents/MacOS/yania
 chmod +x Yania.app/Contents/MacOS/yania
@@ -63,7 +63,21 @@ PLIST
 # Ad-hoc signature (no Developer ID required for an unsigned distribution).
 codesign --force --deep --sign - Yania.app
 
-# ditto preserves permissions and the signature; prefer it over zip/tar.
-ditto -c -k --sequesterRsrc --keepParent Yania.app "dist/${zip_name}"
+# Stage a clean mount source: the app plus a symlink to /Applications, so the mounted
+# volume supports the usual drag-Yania.app-to-Applications install gesture.
+mkdir -p dmg-staging
+cp -R Yania.app dmg-staging/
+ln -s /Applications dmg-staging/Applications
 
-echo "packaged: dist/${zip_name}"
+# Native compressed read-only disk image; no third-party tooling involved.
+hdiutil create \
+  -volname "Yania ${version}" \
+  -srcfolder dmg-staging \
+  -ov \
+  -format UDZO \
+  "dist/${dmg_name}"
+
+# Do not leave the staging tree behind.
+rm -rf dmg-staging
+
+echo "packaged: dist/${dmg_name}"
