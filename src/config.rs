@@ -526,3 +526,50 @@ vector_index_kind = "hnsw_sq"
         assert_eq!(pick::<usize>(None, None, 3), 3);
     }
 }
+
+/// Persist the GUI preferences a user can change at runtime: the last opened root plus the MCP
+/// auto-start and bind settings. All other keys in the existing file are preserved verbatim.
+///
+/// Writing is atomic (temp file + rename) so a crash cannot leave a truncated config behind.
+pub fn save_preferences(
+    path: &Path,
+    root: &Path,
+    bind: SocketAddr,
+    auto_start: bool,
+) -> Result<()> {
+    let mut table: toml::Table = if path.exists() {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| YaniaError::Config(format!("failed to read {}: {e}", path.display())))?;
+        text.parse::<toml::Table>()
+            .map_err(|e| YaniaError::Config(format!("failed to parse {}: {e}", path.display())))?
+    } else {
+        toml::Table::new()
+    };
+
+    table.insert(
+        "root".to_string(),
+        toml::Value::String(root.to_string_lossy().into_owned()),
+    );
+    let mcp_entry = table
+        .entry("mcp".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let mcp = mcp_entry
+        .as_table_mut()
+        .ok_or_else(|| YaniaError::Config("[mcp] in the config file must be a table".into()))?;
+    mcp.insert("auto_start".to_string(), toml::Value::Boolean(auto_start));
+    mcp.insert("bind".to_string(), toml::Value::String(bind.to_string()));
+
+    let rendered = toml::to_string_pretty(&table)
+        .map_err(|e| YaniaError::Config(format!("failed to serialize config: {e}")))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            YaniaError::Config(format!("failed to create {}: {e}", parent.display()))
+        })?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, rendered)
+        .map_err(|e| YaniaError::Config(format!("failed to write {}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| YaniaError::Config(format!("failed to replace {}: {e}", path.display())))?;
+    Ok(())
+}

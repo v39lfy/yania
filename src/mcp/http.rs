@@ -136,12 +136,53 @@ pub async fn serve_http_on(
         )));
     }
 
-    let base = format!("http://{local_addr}");
     let catalog = Arc::new(WikiCatalog::open(store.db_path()).await?);
     let _catalog_watcher =
         spawn_catalog_watcher((*catalog).clone(), Arc::clone(&fs), shutdown.child_token());
     let dao: Arc<dyn YaniaDao> = Arc::new(LocalDao::new(fs, catalog, store, embedder));
 
+    serve_http_dao_loop(listener, dao, indexer, auth, opts, shutdown, true).await
+}
+
+/// In-process MCP server used by the native GUI.
+///
+/// The desktop app already owns a shared [`YaniaDao`] (and therefore a single `WikiCatalog` and
+/// filesystem watcher); this variant reuses it instead of opening a second database/watcher. It
+/// listens only for the supplied shutdown token and never installs a process-wide signal handler,
+/// so the settings panel can stop/restart MCP at runtime without stealing Ctrl-C from the app.
+pub async fn serve_http_with_dao(
+    listener: TcpListener,
+    dao: Arc<dyn YaniaDao>,
+    indexer: IndexerHandle,
+    auth: Arc<AuthService>,
+    opts: HttpOptions,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    serve_http_dao_loop(listener, dao, indexer, auth, opts, shutdown, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_http_dao_loop(
+    listener: TcpListener,
+    dao: Arc<dyn YaniaDao>,
+    indexer: IndexerHandle,
+    auth: Arc<AuthService>,
+    opts: HttpOptions,
+    shutdown: CancellationToken,
+    install_signal_handler: bool,
+) -> Result<()> {
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| YaniaError::Internal(format!("failed to read listener address: {e}")))?;
+
+    // Hard security invariant: this listener may only ever bind a loopback address.
+    if !local_addr.ip().is_loopback() {
+        return Err(YaniaError::Config(format!(
+            "refusing to serve MCP on non-loopback address {local_addr}"
+        )));
+    }
+
+    let base = format!("http://{local_addr}");
     let mut http_config = StreamableHttpServerConfig::default();
     http_config.cancellation_token = shutdown.child_token();
     http_config.json_response = opts.json_response;
@@ -185,7 +226,13 @@ pub async fn serve_http_on(
                 }
             }
             _ = shutdown.cancelled() => break,
-            _ = wait_for_shutdown_signal() => {
+            _ = async {
+                if install_signal_handler {
+                    wait_for_shutdown_signal().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 info!("shutdown signal received; stopping HTTP listener");
                 shutdown.cancel();
                 break;

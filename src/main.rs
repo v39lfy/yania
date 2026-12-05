@@ -6,8 +6,8 @@
 //! - `search` — query the existing index from the terminal
 //! - `bench` — isolated synthetic-corpus benchmark
 //!
-//! Running without a subcommand is reserved for the Milestone 3 native GUI; this build prints a
-//! clear note instead of silently doing nothing.
+//! Running without a subcommand launches the native desktop GUI (AppKit on macOS, Win32 on
+//! Windows). The GUI shares the same configuration, index and auth services as the CLI.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -144,8 +144,9 @@ fn run() -> Result<()> {
         .init();
 
     let Some(command) = cli.command.take() else {
-        println!("{}", gui_note());
-        return Ok(());
+        let cfg = build_config(&cli, None, None)?;
+        cfg.validate()?;
+        return yania::ui::run_native_app(cfg);
     };
 
     match command {
@@ -203,15 +204,6 @@ fn run() -> Result<()> {
             runtime.block_on(run_bench(cfg, files, queries, top, corpus_dir, db_dir))
         }
     }
-}
-
-fn gui_note() -> &'static str {
-    "Yania Desktop GUI is Milestone 3 and is not part of this build.\n\
-     Headless commands available now:\n\
-       yania serve   [--transport http|stdio] [--bind 127.0.0.1:3920] [--as-bot <id>]\n\
-       yania index\n\
-       yania search  <query> [--mode vector|fts|hybrid] [--top N]\n\
-       yania bench   [--files N] [--queries N]"
 }
 
 // ---------------------------------------------------------------------------
