@@ -310,255 +310,314 @@ fn update_mcp() {
     let running = super::current_mcp_running();
     let address = super::mcp_address();
     let (files, chunks) = super::mcp_counts();
-    with_bot_mut(|state| unsafe {
-        util::set_window_text(
+    let Some((status, address_label, counts_label, toggle)) = with_bot(|state| {
+        (
             state.mcp_status,
+            state.address,
+            state.counts,
+            state.toggle_mcp,
+        )
+    }) else {
+        return;
+    };
+    unsafe {
+        util::set_window_text(
+            status,
             if running {
                 "MCP 运行中（仅回环地址）"
             } else {
                 "MCP 已停止"
             },
         );
-        util::set_window_text(state.address, &address);
+        util::set_window_text(address_label, &address);
         util::set_window_text(
-            state.counts,
+            counts_label,
             &format!("已索引 {files} 文件 / {chunks} 分块"),
         );
-        util::set_window_text(
-            state.toggle_mcp,
-            if running { "停止 MCP" } else { "启动 MCP" },
-        );
-    });
+        util::set_window_text(toggle, if running { "停止 MCP" } else { "启动 MCP" });
+    }
 }
 
 fn layout() {
-    with_bot_mut(|state| {
-        let dpi = state.dpi;
-        let s = |v: i32| util::scale(dpi, v);
-        let rect = unsafe { util::client_rect(state.hwnd) };
-        let width = (rect.right - rect.left).max(s(900));
-        let height = (rect.bottom - rect.top).max(s(600));
-        unsafe {
-            util::move_child(state.mcp_status, s(16), s(12), s(430), s(24));
-            util::move_child(state.address, s(16), s(40), s(560), s(24));
-            util::move_child(state.copy, s(584), s(36), s(100), s(30));
-            util::move_child(state.toggle_mcp, s(692), s(36), s(110), s(30));
-            util::move_child(state.counts, s(814), s(40), width - s(830), s(24));
-            util::move_child(state.bot_list, s(16), s(84), s(250), height - s(148));
-            util::move_child(state.new_bot, s(16), height - s(52), s(78), s(32));
-            util::move_child(state.toggle_bot, s(98), height - s(52), s(80), s(32));
-            util::move_child(state.delete_bot, s(182), height - s(52), s(70), s(32));
-            util::move_child(state.close, width - s(96), height - s(52), s(80), s(32));
-            util::move_child(state.tabs, s(280), s(80), width - s(296), height - s(100));
-        }
-        let page = unsafe { util::tab_rect(state.tabs) };
-        let page_width = (page.right - page.left).max(s(400));
-        let page_height = (page.bottom - page.top).max(s(300));
-        let x = page.left + s(12);
-        let y = page.top + s(12);
-        unsafe {
-            util::move_child(
-                state.acl.list,
-                x,
-                y,
-                page_width - s(24),
-                page_height - s(190),
-            );
-            util::move_child(
-                state.acl.effect,
-                x,
-                y + page_height - s(176),
-                s(100),
-                s(200),
-            );
-            util::move_child(
-                state.acl.scope,
-                x + s(110),
-                y + page_height - s(176),
-                s(330),
-                s(200),
-            );
-            util::move_child(
-                state.acl.read,
-                x + s(454),
-                y + page_height - s(174),
-                s(70),
-                s(24),
-            );
-            util::move_child(
-                state.acl.write,
-                x + s(524),
-                y + page_height - s(174),
-                s(70),
-                s(24),
-            );
-            util::move_child(
-                state.acl.delete,
-                x + s(594),
-                y + page_height - s(174),
-                s(70),
-                s(24),
-            );
-            util::move_child(state.acl.add, x, y + page_height - s(136), s(100), s(30));
-            util::move_child(
-                state.acl.remove,
-                x + s(110),
-                y + page_height - s(136),
-                s(100),
-                s(30),
-            );
-            util::move_child(
-                state.acl.save,
-                x + s(220),
-                y + page_height - s(136),
-                s(100),
-                s(30),
-            );
-            util::move_child(
-                state.acl.status,
-                x,
-                y + page_height - s(96),
-                page_width - s(24),
-                s(24),
-            );
-
-            util::move_child(
-                state.keys.list,
-                x,
-                y,
-                page_width - s(24),
-                page_height - s(100),
-            );
-            util::move_child(state.keys.name, x, y + page_height - s(84), s(240), s(28));
-            util::move_child(
-                state.keys.create,
-                x + s(252),
-                y + page_height - s(84),
-                s(100),
-                s(30),
-            );
-            util::move_child(
-                state.keys.revoke,
-                x + s(362),
-                y + page_height - s(84),
-                s(110),
-                s(30),
-            );
-
-            util::move_child(
-                state.tokens.list,
-                x,
-                y,
-                page_width - s(24),
-                page_height - s(80),
-            );
-            util::move_child(
-                state.tokens.revoke,
-                x,
-                y + page_height - s(64),
-                s(140),
-                s(30),
-            );
-        }
-    });
+    let Some((
+        dpi,
+        hwnd,
+        mcp_status,
+        address,
+        copy,
+        toggle_mcp,
+        counts,
+        bot_list,
+        new_bot,
+        toggle_bot,
+        delete_bot,
+        close,
+        tabs,
+        acl_list,
+        acl_effect,
+        acl_scope,
+        acl_read,
+        acl_write,
+        acl_delete,
+        acl_add,
+        acl_remove,
+        acl_save,
+        acl_status,
+        keys_list,
+        keys_name,
+        keys_create,
+        keys_revoke,
+        tokens_list,
+        tokens_revoke,
+    )) = with_bot(|state| {
+        (
+            state.dpi,
+            state.hwnd,
+            state.mcp_status,
+            state.address,
+            state.copy,
+            state.toggle_mcp,
+            state.counts,
+            state.bot_list,
+            state.new_bot,
+            state.toggle_bot,
+            state.delete_bot,
+            state.close,
+            state.tabs,
+            state.acl.list,
+            state.acl.effect,
+            state.acl.scope,
+            state.acl.read,
+            state.acl.write,
+            state.acl.delete,
+            state.acl.add,
+            state.acl.remove,
+            state.acl.save,
+            state.acl.status,
+            state.keys.list,
+            state.keys.name,
+            state.keys.create,
+            state.keys.revoke,
+            state.tokens.list,
+            state.tokens.revoke,
+        )
+    })
+    else {
+        return;
+    };
+    let s = |v: i32| util::scale(dpi, v);
+    let rect = unsafe { util::client_rect(hwnd) };
+    let width = (rect.right - rect.left).max(s(900));
+    let height = (rect.bottom - rect.top).max(s(600));
+    unsafe {
+        util::move_child(mcp_status, s(16), s(12), s(430), s(24));
+        util::move_child(address, s(16), s(40), s(560), s(24));
+        util::move_child(copy, s(584), s(36), s(100), s(30));
+        util::move_child(toggle_mcp, s(692), s(36), s(110), s(30));
+        util::move_child(counts, s(814), s(40), width - s(830), s(24));
+        util::move_child(bot_list, s(16), s(84), s(250), height - s(148));
+        util::move_child(new_bot, s(16), height - s(52), s(78), s(32));
+        util::move_child(toggle_bot, s(98), height - s(52), s(80), s(32));
+        util::move_child(delete_bot, s(182), height - s(52), s(70), s(32));
+        util::move_child(close, width - s(96), height - s(52), s(80), s(32));
+        util::move_child(tabs, s(280), s(80), width - s(296), height - s(100));
+    }
+    let page = unsafe { util::tab_rect(tabs) };
+    let page_width = (page.right - page.left).max(s(400));
+    let page_height = (page.bottom - page.top).max(s(300));
+    let x = page.left + s(12);
+    let y = page.top + s(12);
+    unsafe {
+        util::move_child(acl_list, x, y, page_width - s(24), page_height - s(190));
+        util::move_child(acl_effect, x, y + page_height - s(176), s(100), s(200));
+        util::move_child(
+            acl_scope,
+            x + s(110),
+            y + page_height - s(176),
+            s(330),
+            s(200),
+        );
+        util::move_child(acl_read, x + s(454), y + page_height - s(174), s(70), s(24));
+        util::move_child(
+            acl_write,
+            x + s(524),
+            y + page_height - s(174),
+            s(70),
+            s(24),
+        );
+        util::move_child(
+            acl_delete,
+            x + s(594),
+            y + page_height - s(174),
+            s(70),
+            s(24),
+        );
+        util::move_child(acl_add, x, y + page_height - s(136), s(100), s(30));
+        util::move_child(
+            acl_remove,
+            x + s(110),
+            y + page_height - s(136),
+            s(100),
+            s(30),
+        );
+        util::move_child(
+            acl_save,
+            x + s(220),
+            y + page_height - s(136),
+            s(100),
+            s(30),
+        );
+        util::move_child(
+            acl_status,
+            x,
+            y + page_height - s(96),
+            page_width - s(24),
+            s(24),
+        );
+        util::move_child(keys_list, x, y, page_width - s(24), page_height - s(100));
+        util::move_child(keys_name, x, y + page_height - s(84), s(240), s(28));
+        util::move_child(
+            keys_create,
+            x + s(252),
+            y + page_height - s(84),
+            s(100),
+            s(30),
+        );
+        util::move_child(
+            keys_revoke,
+            x + s(362),
+            y + page_height - s(84),
+            s(110),
+            s(30),
+        );
+        util::move_child(tokens_list, x, y, page_width - s(24), page_height - s(80));
+        util::move_child(tokens_revoke, x, y + page_height - s(64), s(140), s(30));
+    }
 }
 
 fn show_tab(index: i32) {
-    with_bot(|state| unsafe {
-        let visible = |hwnd: HWND| {
-            let _ = ShowWindow(hwnd, if index == 0 { SW_SHOW } else { SW_HIDE });
-        };
-        visible(state.acl.list);
-        visible(state.acl.effect);
-        visible(state.acl.scope);
-        visible(state.acl.read);
-        visible(state.acl.write);
-        visible(state.acl.delete);
-        visible(state.acl.add);
-        visible(state.acl.remove);
-        visible(state.acl.save);
-        visible(state.acl.status);
-        let key_visible = |hwnd: HWND| {
-            let _ = ShowWindow(hwnd, if index == 1 { SW_SHOW } else { SW_HIDE });
-        };
-        key_visible(state.keys.list);
-        key_visible(state.keys.name);
-        key_visible(state.keys.create);
-        key_visible(state.keys.revoke);
-        let token_visible = |hwnd: HWND| {
-            let _ = ShowWindow(hwnd, if index == 2 { SW_SHOW } else { SW_HIDE });
-        };
-        token_visible(state.tokens.list);
-        token_visible(state.tokens.revoke);
-    });
+    let Some(handles) = with_bot(|state| {
+        (
+            vec![
+                state.acl.list,
+                state.acl.effect,
+                state.acl.scope,
+                state.acl.read,
+                state.acl.write,
+                state.acl.delete,
+                state.acl.add,
+                state.acl.remove,
+                state.acl.save,
+                state.acl.status,
+            ],
+            vec![
+                state.keys.list,
+                state.keys.name,
+                state.keys.create,
+                state.keys.revoke,
+            ],
+            vec![state.tokens.list, state.tokens.revoke],
+        )
+    }) else {
+        return;
+    };
+    for hwnd in handles.0 {
+        let _ = unsafe { ShowWindow(hwnd, if index == 0 { SW_SHOW } else { SW_HIDE }) };
+    }
+    for hwnd in handles.1 {
+        let _ = unsafe { ShowWindow(hwnd, if index == 1 { SW_SHOW } else { SW_HIDE }) };
+    }
+    for hwnd in handles.2 {
+        let _ = unsafe { ShowWindow(hwnd, if index == 2 { SW_SHOW } else { SW_HIDE }) };
+    }
 }
 
 fn refresh_bot_list() {
+    let Some((list, bots, selected)) =
+        with_bot(|state| (state.bot_list, state.bots.clone(), state.selected_bot))
+    else {
+        return;
+    };
     SUPPRESS_BOT_SELECTION.with(|flag| flag.set(true));
-    with_bot_mut(|state| {
-        unsafe {
-            util::clear_list(state.bot_list);
-        }
-        for bot in &state.bots {
-            let row = [
-                bot.name.clone(),
-                if bot.disabled {
-                    "已禁用"
-                } else {
-                    "已启用"
-                }
-                .to_string(),
-            ];
-            unsafe { util::add_list_row(state.bot_list, &row) };
-        }
-        if let Some(selected) = state.selected_bot {
-            if let Some(index) = state.bots.iter().position(|b| b.id == selected) {
-                SUPPRESS_BOT_SELECTION.with(|flag| flag.set(true));
-                unsafe { util::select_list_row(state.bot_list, index) };
+    unsafe { util::clear_list(list) };
+    for bot in &bots {
+        let row = [
+            bot.name.clone(),
+            if bot.disabled {
+                "已禁用"
+            } else {
+                "已启用"
             }
+            .to_string(),
+        ];
+        unsafe { util::add_list_row(list, &row) };
+    }
+    if let Some(selected) = selected {
+        if let Some(index) = bots.iter().position(|bot| bot.id == selected) {
+            unsafe { util::select_list_row(list, index) };
         }
-    });
+    }
     SUPPRESS_BOT_SELECTION.with(|flag| flag.set(false));
 }
 
 fn refresh_detail() {
-    let pending = with_bot(|state| state.pending_rules.clone()).unwrap_or_default();
+    let Some((acl_list, keys_list, tokens_list, acl_status, toggle_text, pending, detail)) =
+        with_bot(|state| {
+            (
+                state.acl.list,
+                state.keys.list,
+                state.tokens.list,
+                state.acl.status,
+                state.detail.as_ref().map(|d| {
+                    if d.bot.disabled {
+                        "启用 Bot"
+                    } else {
+                        "禁用 Bot"
+                    }
+                }),
+                state.pending_rules.clone(),
+                state.detail.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    let key_ids: Vec<i64> = detail
+        .as_ref()
+        .map(|d| d.secret_keys.iter().map(|k| k.id).collect())
+        .unwrap_or_default();
+    let token_ids: Vec<i64> = detail
+        .as_ref()
+        .map(|d| d.tokens.iter().map(|t| t.id).collect())
+        .unwrap_or_default();
     SUPPRESS_BOT_SELECTION.with(|flag| flag.set(true));
-    with_bot_mut(|state| {
-        let detail = state.detail.clone();
-        unsafe {
-            util::clear_list(state.acl.list);
-            util::clear_list(state.keys.list);
-            util::clear_list(state.tokens.list);
-        }
-        state.key_ids.clear();
-        state.token_ids.clear();
-        for rule in &pending {
-            let effect = match &rule.effect {
-                Effect::Allow => "Allow",
-                Effect::Deny => "Deny",
-            };
-            let scope = match &rule.scope {
-                ScopeType::All => "全部".to_string(),
-                ScopeType::Group(path) | ScopeType::File(path) => path.clone(),
-            };
-            let row = [
-                effect.to_string(),
-                scope,
-                yes(rule.can_read),
-                yes(rule.can_write),
-                yes(rule.can_delete),
-            ];
-            unsafe { util::add_list_row(state.acl.list, &row) };
-        }
-        let Some(detail) = detail else {
-            unsafe { util::set_window_text(state.acl.status, "选择左侧 Bot 以编辑 ACL") };
-            SUPPRESS_BOT_SELECTION.with(|flag| flag.set(false));
-            return;
+    unsafe {
+        util::clear_list(acl_list);
+        util::clear_list(keys_list);
+        util::clear_list(tokens_list);
+    }
+    for rule in &pending {
+        let effect = match &rule.effect {
+            Effect::Allow => "Allow",
+            Effect::Deny => "Deny",
         };
+        let scope = match &rule.scope {
+            ScopeType::All => "全部".to_string(),
+            ScopeType::Group(path) | ScopeType::File(path) => path.clone(),
+        };
+        let row = [
+            effect.to_string(),
+            scope,
+            yes(rule.can_read),
+            yes(rule.can_write),
+            yes(rule.can_delete),
+        ];
+        unsafe { util::add_list_row(acl_list, &row) };
+    }
+    if let Some(detail) = &detail {
         unsafe {
             util::set_window_text(
-                state.acl.status,
+                acl_status,
                 &format!("{} · 共 {} 条规则", detail.bot.name, pending.len()),
             );
         }
@@ -568,8 +627,7 @@ fn refresh_detail() {
                 key.key_prefix.clone(),
                 if key.revoked { "已吊销" } else { "有效" }.to_string(),
             ];
-            unsafe { util::add_list_row(state.keys.list, &row) };
-            state.key_ids.push(key.id);
+            unsafe { util::add_list_row(keys_list, &row) };
         }
         for token in &detail.tokens {
             let row = [
@@ -577,18 +635,20 @@ fn refresh_detail() {
                 format_ts(token.access_expires_at),
                 if token.revoked { "已吊销" } else { "有效" }.to_string(),
             ];
-            unsafe { util::add_list_row(state.tokens.list, &row) };
-            state.token_ids.push(token.id);
+            unsafe { util::add_list_row(tokens_list, &row) };
         }
-    });
+    } else {
+        unsafe { util::set_window_text(acl_status, "选择左侧 Bot 以编辑 ACL") };
+    }
     SUPPRESS_BOT_SELECTION.with(|flag| flag.set(false));
-    if let Some(disabled) = with_bot(|s| s.detail.as_ref().map(|d| d.bot.disabled)).flatten() {
-        with_bot(|state| unsafe {
-            util::set_window_text(
-                state.toggle_bot,
-                if disabled { "启用 Bot" } else { "禁用 Bot" },
-            );
-        });
+    with_bot_mut(|state| {
+        state.key_ids = key_ids;
+        state.token_ids = token_ids;
+    });
+    if let Some(text) = toggle_text {
+        if let Some(toggle) = with_bot(|state| state.toggle_bot) {
+            unsafe { util::set_window_text(toggle, text) };
+        }
     }
 }
 
@@ -676,40 +736,67 @@ fn format_ts(ts: i64) -> String {
 }
 
 fn selected_bot_id() -> Option<i64> {
-    with_bot(|state| {
-        unsafe { util::selected_list_row(state.bot_list) }
-            .and_then(|index| state.bots.get(index).map(|b| b.id))
-            .or(state.selected_bot)
-    })
-    .flatten()
+    let (list, bots, selected) =
+        with_bot(|state| (state.bot_list, state.bots.clone(), state.selected_bot))?;
+    let row = unsafe { util::selected_list_row(list) };
+    row.and_then(|index| bots.get(index).map(|bot| bot.id))
+        .or(selected)
+}
+
+fn set_acl_status(message: &str) {
+    let Some(status) = with_bot(|state| state.acl.status) else {
+        return;
+    };
+    unsafe { util::set_window_text(status, message) };
 }
 
 fn effect_defaults() {
-    with_bot(|state| {
-        let deny = unsafe { util::combo_index(state.acl.effect) } == 1;
-        unsafe {
-            util::set_checked(state.acl.read, true);
-            util::set_checked(state.acl.write, deny);
-            util::set_checked(state.acl.delete, deny);
-        }
-    });
+    let Some((effect, read, write, delete)) = with_bot(|state| {
+        (
+            state.acl.effect,
+            state.acl.read,
+            state.acl.write,
+            state.acl.delete,
+        )
+    }) else {
+        return;
+    };
+    let deny = unsafe { util::combo_index(effect) } == 1;
+    unsafe {
+        util::set_checked(read, true);
+        util::set_checked(write, deny);
+        util::set_checked(delete, deny);
+    }
 }
 
 fn add_rule() {
+    let Some((effect_combo, scope_combo, read_check, write_check, delete_check)) =
+        with_bot(|state| {
+            (
+                state.acl.effect,
+                state.acl.scope,
+                state.acl.read,
+                state.acl.write,
+                state.acl.delete,
+            )
+        })
+    else {
+        return;
+    };
+    let effect = if unsafe { util::combo_index(effect_combo) } == 1 {
+        Effect::Deny
+    } else {
+        Effect::Allow
+    };
+    let scope_text = unsafe { util::combo_text(scope_combo) };
+    let read = unsafe { util::is_checked(read_check) };
+    let write = unsafe { util::is_checked(write_check) };
+    let delete = unsafe { util::is_checked(delete_check) };
+    if !read && !write && !delete {
+        set_acl_status("请至少选择一个权限");
+        return;
+    }
     with_bot_mut(|state| {
-        let effect = if unsafe { util::combo_index(state.acl.effect) } == 1 {
-            Effect::Deny
-        } else {
-            Effect::Allow
-        };
-        let scope_text = unsafe { util::combo_text(state.acl.scope) };
-        let read = unsafe { util::is_checked(state.acl.read) };
-        let write = unsafe { util::is_checked(state.acl.write) };
-        let delete = unsafe { util::is_checked(state.acl.delete) };
-        if !read && !write && !delete {
-            unsafe { util::set_window_text(state.acl.status, "请至少选择一个权限") };
-            return;
-        }
         state.pending_rules.push(AclRule::with_effect(
             effect,
             scope_for_text(&scope_text),
@@ -722,27 +809,28 @@ fn add_rule() {
 }
 
 fn remove_rule() {
+    let Some(list) = with_bot(|state| state.acl.list) else {
+        return;
+    };
+    let Some(index) = (unsafe { util::selected_list_row(list) }) else {
+        return;
+    };
     with_bot_mut(|state| {
-        if let Some(index) = unsafe { util::selected_list_row(state.acl.list) } {
-            if index < state.pending_rules.len() {
-                state.pending_rules.remove(index);
-            }
+        if index < state.pending_rules.len() {
+            state.pending_rules.remove(index);
         }
     });
     refresh_detail();
 }
 
 fn save_rules() {
-    let bot_id = with_bot(|s| s.selected_bot).flatten();
-    let Some(bot_id) = bot_id else {
-        with_bot(|state| unsafe {
-            util::set_window_text(state.acl.status, "请先选择一个 Bot")
-        });
+    let Some(bot_id) = with_bot(|s| s.selected_bot).flatten() else {
+        set_acl_status("请先选择一个 Bot");
         return;
     };
     let rules = with_bot(|s| s.pending_rules.clone()).unwrap_or_default();
     send_command(UiCommand::SaveBotAcl { bot_id, rules });
-    with_bot(|state| unsafe { util::set_window_text(state.acl.status, "正在保存 ACL…") });
+    set_acl_status("正在保存 ACL…");
 }
 
 fn new_bot() {
@@ -819,14 +907,15 @@ fn create_key() {
     let Some(bot_id) = with_bot(|s| s.selected_bot).flatten() else {
         return;
     };
-    let hwnd = with_bot(|s| s.hwnd).unwrap_or_default();
-    let name = with_bot(|state| unsafe { util::window_text(state.keys.name) }).unwrap_or_default();
+    let Some(name_field) = with_bot(|state| state.keys.name) else {
+        return;
+    };
+    let name = unsafe { util::window_text(name_field) };
     let name = if name.trim().is_empty() {
         "default".to_string()
     } else {
         name.trim().to_string()
     };
-    let _ = hwnd;
     send_command(UiCommand::CreateBotKey { bot_id, name });
 }
 
@@ -834,11 +923,12 @@ fn revoke_key() {
     let Some(bot_id) = with_bot(|s| s.selected_bot).flatten() else {
         return;
     };
-    let selection = with_bot(|state| {
-        unsafe { util::selected_list_row(state.keys.list) }
-            .and_then(|index| state.key_ids.get(index).copied())
-    })
-    .flatten();
+    let Some(list) = with_bot(|state| state.keys.list) else {
+        return;
+    };
+    let row = unsafe { util::selected_list_row(list) };
+    let selection =
+        with_bot(|state| row.and_then(|index| state.key_ids.get(index).copied())).flatten();
     if let Some(key_id) = selection {
         send_command(UiCommand::RevokeBotKey { bot_id, key_id });
     }
@@ -848,11 +938,12 @@ fn revoke_token() {
     let Some(bot_id) = with_bot(|s| s.selected_bot).flatten() else {
         return;
     };
-    let selection = with_bot(|state| {
-        unsafe { util::selected_list_row(state.tokens.list) }
-            .and_then(|index| state.token_ids.get(index).copied())
-    })
-    .flatten();
+    let Some(list) = with_bot(|state| state.tokens.list) else {
+        return;
+    };
+    let row = unsafe { util::selected_list_row(list) };
+    let selection =
+        with_bot(|state| row.and_then(|index| state.token_ids.get(index).copied())).flatten();
     if let Some(token_id) = selection {
         send_command(UiCommand::RevokeBotToken { bot_id, token_id });
     }

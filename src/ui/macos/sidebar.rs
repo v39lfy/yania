@@ -15,7 +15,7 @@ use objc2_foundation::{NSArray, NSInteger, NSNotification, NSNumber, NSString};
 use crate::dao::MoveRequest;
 use crate::ui::UiCommand;
 
-use super::{ActionTarget, with_state};
+use super::{ActionTarget, with_state, with_state_opt};
 
 pub struct SidebarViews {
     pub outline_scroll: Retained<NSScrollView>,
@@ -174,7 +174,10 @@ define_class!(
             item: Option<&AnyObject>,
         ) -> NSInteger {
             let parent = item.and_then(object_id);
-            with_state(|s| s.children_ids(parent).len() as NSInteger)
+            // AppKit fires the data-source callbacks synchronously from `setDataSource`, which
+            // happens while `UiState::build` is still assembling the window and before `STATE`
+            // is installed. Treat that window as an empty tree instead of panicking.
+            with_state_opt(|s| s.children_ids(parent).len() as NSInteger).unwrap_or(0)
         }
 
         #[unsafe(method_id(outlineView:child:ofItem:))]
@@ -185,18 +188,21 @@ define_class!(
             item: Option<&AnyObject>,
         ) -> Retained<AnyObject> {
             let parent = item.and_then(object_id);
-            let id = with_state(|s| {
+            let id = with_state_opt(|s| {
                 s.children_ids(parent)
                     .get(index as usize)
                     .copied()
                     .unwrap_or(-1)
-            });
+            })
+            .unwrap_or(-1);
             unsafe { Retained::cast_unchecked(NSNumber::new_i64(id)) }
         }
 
         #[unsafe(method(outlineView:isItemExpandable:))]
         fn outlineView_isItemExpandable(&self, _outline: &NSOutlineView, item: &AnyObject) -> bool {
-            object_id(item).is_some_and(|id| with_state(|s| !s.children_ids(Some(id)).is_empty()))
+            object_id(item).is_some_and(|id| {
+                with_state_opt(|s| !s.children_ids(Some(id)).is_empty()).unwrap_or(false)
+            })
         }
 
         #[unsafe(method_id(outlineView:objectValueForTableColumn:byItem:))]
@@ -206,13 +212,11 @@ define_class!(
             _column: Option<&NSTableColumn>,
             item: Option<&AnyObject>,
         ) -> Option<Retained<AnyObject>> {
-            match item.and_then(object_id) {
-                Some(id) => {
-                    let label = with_state(|s| s.outline_label(id));
-                    Some(unsafe { Retained::cast_unchecked(NSString::from_str(&label)) })
-                }
+            let label = match item.and_then(object_id) {
+                Some(id) => with_state_opt(|s| s.outline_label(id)),
                 None => None,
-            }
+            };
+            label.map(|label| unsafe { Retained::cast_unchecked(NSString::from_str(&label)) })
         }
 
         #[allow(deprecated)]
@@ -280,7 +284,7 @@ define_class!(
                 return false.into();
             };
             let parent = item.and_then(object_id);
-            let (to_dir_id, target_id, position) = with_state(|state| {
+            let Some((to_dir_id, target_id, position)) = with_state_opt(|state| {
                 if index < 0 {
                     (parent, None, "inside".to_string())
                 } else {
@@ -291,7 +295,9 @@ define_class!(
                         (parent, siblings.last().copied(), "after".to_string())
                     }
                 }
-            });
+            }) else {
+                return false.into();
+            };
             if position != "inside" && target_id.is_none() {
                 return false.into();
             }
@@ -301,7 +307,7 @@ define_class!(
                 target_id,
                 position: Some(position),
             });
-            with_state(|state| state.send(command));
+            super::send_ui(command);
             true.into()
         }
     }
@@ -309,13 +315,15 @@ define_class!(
     unsafe impl NSOutlineViewDelegate for OutlineSource {
         #[unsafe(method(outlineViewSelectionDidChange:))]
         fn outlineViewSelectionDidChange(&self, _notification: &NSNotification) {
-            let id = with_state(|s| {
-                let row = s.outline.selectedRow();
-                if row < 0 {
-                    return None;
-                }
-                s.outline.itemAtRow(row).and_then(|obj| object_id(&obj))
-            });
+            let Some(outline) = with_state_opt(|s| s.outline.clone()) else {
+                return;
+            };
+            let row = outline.selectedRow();
+            if row < 0 {
+                return;
+            }
+            let item = outline.itemAtRow(row);
+            let id = item.and_then(|obj| object_id(&obj));
             if let Some(id) = id {
                 super::open_outline_node(id);
             }
@@ -343,7 +351,7 @@ define_class!(
     unsafe impl NSTableViewDataSource for SearchSource {
         #[unsafe(method(numberOfRowsInTableView:))]
         fn numberOfRowsInTableView(&self, _table: &NSTableView) -> NSInteger {
-            with_state(|s| s.hits.len() as NSInteger)
+            with_state_opt(|s| s.hits.len() as NSInteger).unwrap_or(0)
         }
 
         #[unsafe(method_id(tableView:objectValueForTableColumn:row:))]
@@ -353,7 +361,7 @@ define_class!(
             _column: Option<&NSTableColumn>,
             row: NSInteger,
         ) -> Option<Retained<AnyObject>> {
-            let label = with_state(|s| {
+            let label = with_state_opt(|s| {
                 s.hits.get(row as usize).map(|hit| {
                     let title = if hit.heading_path.is_empty() {
                         hit.rel_path.clone()
@@ -363,7 +371,9 @@ define_class!(
                     format!("{}   L{}-{}", title, hit.start_line, hit.end_line)
                 })
             });
-            label.map(|label| unsafe { Retained::cast_unchecked(NSString::from_str(&label)) })
+            label
+                .flatten()
+                .map(|label| unsafe { Retained::cast_unchecked(NSString::from_str(&label)) })
         }
     }
 

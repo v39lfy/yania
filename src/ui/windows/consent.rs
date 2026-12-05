@@ -237,44 +237,42 @@ unsafe fn create(data: ConsentPromptData) {
 }
 
 fn refresh_rules() {
-    CONSENT.with(|cell| {
+    let Some((list, status, pending)) = CONSENT.with(|cell| {
         let borrow = cell.borrow();
-        let Some(state) = borrow.as_ref() else {
-            return;
+        let state = borrow.as_ref()?;
+        Some((state.rules, state.status, state.pending.clone()))
+    }) else {
+        return;
+    };
+    unsafe { util::clear_list(list) };
+    for rule in &pending {
+        let effect = match &rule.effect {
+            Effect::Allow => "Allow",
+            Effect::Deny => "Deny",
         };
-        unsafe {
-            util::clear_list(state.rules);
-        }
-        for rule in &state.pending {
-            let effect = match &rule.effect {
-                Effect::Allow => "Allow",
-                Effect::Deny => "Deny",
-            };
-            let scope = match &rule.scope {
-                ScopeType::All => "全部".to_string(),
-                ScopeType::Group(path) | ScopeType::File(path) => path.clone(),
-            };
-            let row = [
-                effect.to_string(),
-                scope,
-                yes(rule.can_read),
-                yes(rule.can_write),
-                yes(rule.can_delete),
-            ];
-            unsafe { util::add_list_row(state.rules, &row) };
-        }
-        let count = state.pending.len();
-        unsafe {
-            util::set_window_text(
-                state.status,
-                if count == 0 {
-                    "尚未添加规则"
-                } else {
-                    "规则将在批准后生效；Deny 始终优先"
-                },
-            );
-        }
-    });
+        let scope = match &rule.scope {
+            ScopeType::All => "全部".to_string(),
+            ScopeType::Group(path) | ScopeType::File(path) => path.clone(),
+        };
+        let row = [
+            effect.to_string(),
+            scope,
+            yes(rule.can_read),
+            yes(rule.can_write),
+            yes(rule.can_delete),
+        ];
+        unsafe { util::add_list_row(list, &row) };
+    }
+    unsafe {
+        util::set_window_text(
+            status,
+            if pending.is_empty() {
+                "尚未添加规则"
+            } else {
+                "规则将在批准后生效；Deny 始终优先"
+            },
+        );
+    }
 }
 
 fn yes(value: bool) -> String {
@@ -282,34 +280,32 @@ fn yes(value: bool) -> String {
 }
 
 fn set_effect_defaults() {
-    CONSENT.with(|cell| {
-        if let Some(state) = cell.borrow().as_ref() {
-            let deny = unsafe { util::combo_index(state.effect) } == 1;
-            unsafe {
-                util::set_checked(state.read, true);
-                util::set_checked(state.write, deny);
-                util::set_checked(state.delete, deny);
-            }
-        }
-    });
+    let Some((effect, read, write, delete)) = CONSENT.with(|cell| {
+        let borrow = cell.borrow();
+        let state = borrow.as_ref()?;
+        Some((state.effect, state.read, state.write, state.delete))
+    }) else {
+        return;
+    };
+    let deny = unsafe { util::combo_index(effect) } == 1;
+    unsafe {
+        util::set_checked(read, true);
+        util::set_checked(write, deny);
+        util::set_checked(delete, deny);
+    }
 }
 
 fn current_mode() -> i32 {
-    CONSENT.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|s| unsafe { util::combo_index(s.mode) })
-            .unwrap_or(0)
-    })
+    let combo = CONSENT.with(|cell| cell.borrow().as_ref().map(|s| s.mode));
+    match combo {
+        Some(combo) => unsafe { util::combo_index(combo) },
+        None => 0,
+    }
 }
 
 fn selected_bot() -> Option<(i64, Vec<AclRule>)> {
-    let index = CONSENT.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|s| unsafe { util::combo_index(s.bot) })
-            .unwrap_or(-1)
-    });
+    let combo = CONSENT.with(|cell| cell.borrow().as_ref().map(|s| s.bot))?;
+    let index = unsafe { util::combo_index(combo) };
     if index < 0 {
         return None;
     }
@@ -324,15 +320,18 @@ fn selected_bot() -> Option<(i64, Vec<AclRule>)> {
 fn mode_changed() {
     let existing = current_mode() == 1;
     let rules = selected_bot().map(|(_, rules)| rules).unwrap_or_default();
-    CONSENT.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            unsafe {
-                util::enable(state.name, !existing);
-                util::enable(state.bot, existing);
-            }
-            state.pending = if existing { rules } else { Vec::new() };
-        }
+    let controls = CONSENT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let state = borrow.as_mut()?;
+        state.pending = if existing { rules } else { Vec::new() };
+        Some((state.name, state.bot))
     });
+    if let Some((name, bot)) = controls {
+        unsafe {
+            util::enable(name, !existing);
+            util::enable(bot, existing);
+        }
+    }
     refresh_rules();
     let has_bots = CONSENT.with(|cell| {
         cell.borrow()
@@ -361,22 +360,43 @@ fn bot_changed() {
 }
 
 fn add_rule() {
+    let Some((effect_combo, scope_combo, read_check, write_check, delete_check, status)) = CONSENT
+        .with(|cell| {
+            let borrow = cell.borrow();
+            let state = borrow.as_ref()?;
+            Some((
+                state.effect,
+                state.scope,
+                state.read,
+                state.write,
+                state.delete,
+                state.status,
+            ))
+        })
+    else {
+        return;
+    };
+    let effect = if unsafe { util::combo_index(effect_combo) } == 1 {
+        Effect::Deny
+    } else {
+        Effect::Allow
+    };
+    let scope_text = unsafe { util::combo_text(scope_combo) };
+    let scope = scope_for_text(&scope_text);
+    let mut read = unsafe { util::is_checked(read_check) };
+    let mut write = unsafe { util::is_checked(write_check) };
+    let mut delete = unsafe { util::is_checked(delete_check) };
+    if !read && !write && !delete {
+        unsafe { util::set_window_text(status, "请至少选择一个权限") };
+        return;
+    }
+    if effect == Effect::Deny {
+        read = true;
+        write = true;
+        delete = true;
+    }
     CONSENT.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
-            let effect = if unsafe { util::combo_index(state.effect) } == 1 {
-                Effect::Deny
-            } else {
-                Effect::Allow
-            };
-            let scope_text = unsafe { util::combo_text(state.scope) };
-            let scope = scope_for_text(&scope_text);
-            let read = unsafe { util::is_checked(state.read) };
-            let write = unsafe { util::is_checked(state.write) };
-            let delete = unsafe { util::is_checked(state.delete) };
-            if !read && !write && !delete {
-                unsafe { util::set_window_text(state.status, "请至少选择一个权限") };
-                return;
-            }
             state
                 .pending
                 .push(AclRule::with_effect(effect, scope, read, write, delete));
@@ -386,13 +406,16 @@ fn add_rule() {
 }
 
 fn remove_rule() {
+    let Some(list) = CONSENT.with(|cell| cell.borrow().as_ref().map(|s| s.rules)) else {
+        return;
+    };
+    let Some(index) = (unsafe { util::selected_list_row(list) }) else {
+        return;
+    };
     CONSENT.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
-            let selected = unsafe { util::selected_list_row(state.rules) };
-            if let Some(index) = selected {
-                if index < state.pending.len() {
-                    state.pending.remove(index);
-                }
+            if index < state.pending.len() {
+                state.pending.remove(index);
             }
         }
     });
@@ -401,26 +424,31 @@ fn remove_rule() {
 
 fn approve() {
     let mode = current_mode();
+    let name_field = CONSENT.with(|cell| cell.borrow().as_ref().map(|s| s.name));
+    let name = name_field.map(|field| unsafe { util::window_text(field) });
+    // Resolve the selected existing Bot before entering the `CONSENT` borrow: `selected_bot`
+    // reads a Win32 combo box with `SendMessageW`, which can re-enter this window's WndProc.
+    let existing_bot = if mode == 1 {
+        selected_bot().map(|(bot_id, _)| bot_id)
+    } else {
+        None
+    };
     let outcome = CONSENT.with(|cell| {
         let borrow = cell.borrow();
         let state = borrow.as_ref()?;
         if mode == 1 {
-            let (bot_id, _) = selected_bot()?;
+            let bot_id = existing_bot?;
             Some((
                 state.data.consent_id.clone(),
                 UiBotChoice::Existing(bot_id),
                 state.pending.clone(),
             ))
         } else {
-            let name = unsafe { util::window_text(state.name) };
+            let name = name.clone()?;
             if name.trim().is_empty() {
-                unsafe { util::set_window_text(state.status, "Bot 名称不能为空") };
                 return None;
             }
             if state.pending.is_empty() {
-                unsafe {
-                    util::set_window_text(state.status, "新建 Bot 至少需要一条 ACL 规则")
-                };
                 return None;
             }
             Some((
@@ -434,8 +462,12 @@ fn approve() {
         }
     });
     let Some((consent_id, choice, rules)) = outcome else {
-        if current_mode() == 1 {
+        if mode == 1 {
             set_status("请选择一个现有 Bot", true);
+        } else if name.is_some_and(|name| name.trim().is_empty()) {
+            set_status("Bot 名称不能为空", true);
+        } else {
+            set_status("新建 Bot 至少需要一条 ACL 规则", true);
         }
         return;
     };
@@ -468,11 +500,10 @@ fn close() {
 
 fn set_status(message: &str, is_error: bool) {
     let _ = is_error;
-    CONSENT.with(|cell| {
-        if let Some(state) = cell.borrow().as_ref() {
-            unsafe { util::set_window_text(state.status, message) };
-        }
-    });
+    let status = CONSENT.with(|cell| cell.borrow().as_ref().map(|s| s.status));
+    if let Some(status) = status {
+        unsafe { util::set_window_text(status, message) };
+    }
 }
 
 unsafe extern "system" fn consent_wndproc(

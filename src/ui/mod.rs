@@ -33,6 +33,14 @@ use crate::store::repo::SearchHit;
 /// Bound on queued UI work; posting from the background never blocks the runtime indefinitely.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 128;
 
+/// Default loopback MCP port, parsed from the single source of truth in `config::defaults`.
+pub(crate) fn default_mcp_port() -> u16 {
+    crate::config::defaults::BIND
+        .parse::<SocketAddr>()
+        .map(|bind| bind.port())
+        .unwrap_or(3920)
+}
+
 // ---------------------------------------------------------------------------
 // Shared data transfer objects
 // ---------------------------------------------------------------------------

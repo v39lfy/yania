@@ -214,10 +214,8 @@ pub fn drain_pending() {
                 bot_dialog::handle_event(&event);
             }
             UiEvent::McpStatusChanged(status) => {
-                with_state_mut(|s| {
-                    s.mcp = status;
-                    s.update_mcp_controls();
-                });
+                with_state_mut(|s| s.mcp = status);
+                update_mcp_controls_now();
                 bot_dialog::handle_event(&UiEvent::McpStatusChanged(status));
             }
             UiEvent::ShutdownComplete => {
@@ -227,7 +225,7 @@ pub fn drain_pending() {
                 }
             }
             other => {
-                with_state_mut(|s| s.handle_event(other));
+                apply_event(other);
                 apply_pending_views();
             }
         }
@@ -244,6 +242,248 @@ pub(super) fn with_state<R>(f: impl FnOnce(&UiState) -> R) -> Option<R> {
 
 pub(super) fn with_state_mut<R>(f: impl FnOnce(&mut UiState) -> R) -> Option<R> {
     STATE.with(|cell| cell.borrow_mut().as_mut().map(f))
+}
+
+/// Copyable snapshot of the native handles needed for layout and chrome updates. Taking this
+/// snapshot releases the `RefCell` borrow before any `SetWindowPos` / `SendMessageW` can re-enter a
+/// window procedure (WM_SIZE, EN_CHANGE, list notifications, ...).
+#[derive(Clone, Copy)]
+struct Chrome {
+    hwnd: HWND,
+    tree: HWND,
+    list: HWND,
+    edit: HWND,
+    preview: HWND,
+    search_field: HWND,
+    status: HWND,
+    open_button: HWND,
+    new_button: HWND,
+    edit_mode_button: HWND,
+    split_mode_button: HWND,
+    preview_mode_button: HWND,
+    save_button: HWND,
+    mcp_button: HWND,
+    bots_button: HWND,
+    settings_button: HWND,
+    mode: ViewMode,
+    dpi: u32,
+}
+
+fn chrome_now() -> Option<Chrome> {
+    with_state(|s| Chrome {
+        hwnd: s.hwnd,
+        tree: s.tree,
+        list: s.list,
+        edit: s.edit,
+        preview: s.preview,
+        search_field: s.search_field,
+        status: s.status,
+        open_button: s.open_button,
+        new_button: s.new_button,
+        edit_mode_button: s.edit_mode_button,
+        split_mode_button: s.split_mode_button,
+        preview_mode_button: s.preview_mode_button,
+        save_button: s.save_button,
+        mcp_button: s.mcp_button,
+        bots_button: s.bots_button,
+        settings_button: s.settings_button,
+        mode: s.mode,
+        dpi: s.dpi,
+    })
+}
+
+fn layout_ui(c: Chrome) {
+    let rect = unsafe { util::client_rect(c.hwnd) };
+    let s = |v: i32| util::scale(c.dpi, v);
+    let top = s(44);
+    let status_height = s(22);
+    let width = (rect.right - rect.left).max(s(900));
+    let height = (rect.bottom - rect.top).max(s(600));
+    let content_height = (height - top - status_height).max(1);
+    let sidebar_width = s(250);
+    unsafe {
+        util::move_child(c.open_button, s(10), s(8), s(48), s(28));
+        util::move_child(c.new_button, s(64), s(8), s(48), s(28));
+        util::move_child(c.search_field, s(118), s(8), s(180), s(28));
+        util::move_child(c.edit_mode_button, s(304), s(8), s(46), s(28));
+        util::move_child(c.split_mode_button, s(354), s(8), s(46), s(28));
+        util::move_child(c.preview_mode_button, s(404), s(8), s(46), s(28));
+        util::move_child(c.save_button, s(458), s(8), s(48), s(28));
+        util::move_child(c.mcp_button, s(512), s(8), s(150), s(28));
+        util::move_child(c.bots_button, s(668), s(8), s(84), s(28));
+        util::move_child(c.settings_button, s(756), s(8), s(48), s(28));
+        util::move_child(
+            c.status,
+            s(8),
+            height - status_height + s(2),
+            width - s(16),
+            status_height - s(2),
+        );
+        util::move_child(
+            c.tree,
+            s(4),
+            top + s(4),
+            sidebar_width - s(8),
+            content_height - s(8),
+        );
+        util::move_child(
+            c.list,
+            s(4),
+            top + s(4),
+            sidebar_width - s(8),
+            content_height - s(8),
+        );
+    }
+    layout_content_ui(c, width, top, content_height, sidebar_width);
+}
+
+fn layout_content_ui(c: Chrome, width: i32, top: i32, height: i32, sidebar: i32) {
+    let s = |v: i32| util::scale(c.dpi, v);
+    let x = sidebar + s(4);
+    let total = (width - x - s(4)).max(1);
+    let gap = s(4);
+    match c.mode {
+        ViewMode::Edit => unsafe {
+            util::move_child(c.edit, x, top + s(4), total, height - s(8));
+            util::move_child(c.preview, 0, 0, 0, 0);
+        },
+        ViewMode::Preview => unsafe {
+            util::move_child(c.preview, x, top + s(4), total, height - s(8));
+            util::move_child(c.edit, 0, 0, 0, 0);
+        },
+        ViewMode::Split => {
+            let half = ((total - gap) / 2).max(1);
+            unsafe {
+                util::move_child(c.edit, x, top + s(4), half, height - s(8));
+                util::move_child(
+                    c.preview,
+                    x + half + gap,
+                    top + s(4),
+                    total - half - gap,
+                    height - s(8),
+                );
+            }
+        }
+    }
+}
+
+fn refresh_preview_ui(c: Chrome) {
+    let content = unsafe { editor::text(c.edit) };
+    unsafe { editor::set_preview(c.preview, &content) };
+}
+
+fn apply_mode_ui(c: Chrome) {
+    let (edit_visible, preview_visible) = match c.mode {
+        ViewMode::Edit => (true, false),
+        ViewMode::Split => (true, true),
+        ViewMode::Preview => (false, true),
+    };
+    unsafe {
+        let _ = ShowWindow(c.edit, if edit_visible { SW_SHOW } else { SW_HIDE });
+        let _ = ShowWindow(c.preview, if preview_visible { SW_SHOW } else { SW_HIDE });
+    }
+    let rect = unsafe { util::client_rect(c.hwnd) };
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+    layout_content_ui(
+        c,
+        width,
+        util::scale(c.dpi, 44),
+        (height - util::scale(c.dpi, 66)).max(1),
+        util::scale(c.dpi, 250),
+    );
+    if preview_visible {
+        refresh_preview_ui(c);
+    }
+}
+
+fn title_now() -> String {
+    with_state(|s| {
+        let dir = s
+            .root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Yania".to_string());
+        let page = s
+            .current
+            .as_ref()
+            .map(|p| p.path.clone())
+            .unwrap_or_default();
+        let dirty = if s.current.as_ref().is_some_and(|p| p.dirty) {
+            " — 未保存"
+        } else {
+            ""
+        };
+        if page.is_empty() {
+            format!("Yania — {dir}{dirty}")
+        } else {
+            format!("Yania — {dir} — {page}{dirty}")
+        }
+    })
+    .unwrap_or_else(|| "Yania".to_string())
+}
+
+fn update_title_now() {
+    let Some(hwnd) = with_state(|s| s.hwnd) else {
+        return;
+    };
+    let title = title_now();
+    unsafe { util::set_window_text(hwnd, &title) };
+}
+
+fn set_status_now(message: &str, is_error: bool) {
+    let _ = is_error;
+    let Some(status) = with_state(|s| s.status) else {
+        return;
+    };
+    unsafe { util::set_window_text(status, message) };
+}
+
+fn update_mcp_controls_now() {
+    let Some((button, mcp, terminating)) = with_state(|s| (s.mcp_button, s.mcp, s.terminating))
+    else {
+        return;
+    };
+    let title = if mcp.running {
+        match mcp.bind {
+            Some(bind) => format!("MCP {}:{}", bind.ip(), bind.port()),
+            None => "MCP 运行中".to_string(),
+        }
+    } else {
+        "MCP 已停止".to_string()
+    };
+    unsafe { util::set_window_text(button, &title) };
+    if !terminating {
+        let counts = format!(
+            "MCP {} · 已索引 {} 文件 / {} 分块",
+            if mcp.running {
+                "运行中"
+            } else {
+                "已停止"
+            },
+            mcp.indexed_files,
+            mcp.indexed_chunks
+        );
+        set_status_now(&counts, false);
+    }
+}
+
+fn show_search_results_now(show: bool) {
+    let Some((tree, list)) = with_state(|s| (s.tree, s.list)) else {
+        return;
+    };
+    unsafe {
+        let _ = ShowWindow(tree, if show { SW_HIDE } else { SW_SHOW });
+        let _ = ShowWindow(list, if show { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+pub(super) fn send_command(command: UiCommand) {
+    let result = with_state(|s| s.bg.commands.try_send(command));
+    if let Some(Err(err)) = result {
+        set_status_now(&format!("后台繁忙，请稍后重试: {err}"), true);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,214 +891,9 @@ impl UiState {
         unsafe { editor::set_preview(self.preview, &content) };
     }
 
-    fn update_title(&self) {
-        let dir = self
-            .root
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Yania".to_string());
-        let page = self
-            .current
-            .as_ref()
-            .map(|p| p.path.clone())
-            .unwrap_or_default();
-        let dirty = if self.current.as_ref().is_some_and(|p| p.dirty) {
-            " — 未保存"
-        } else {
-            ""
-        };
-        let title = if page.is_empty() {
-            format!("Yania — {dir}{dirty}")
-        } else {
-            format!("Yania — {dir} — {page}{dirty}")
-        };
-        unsafe { util::set_window_text(self.hwnd, &title) };
-    }
-
-    fn set_status(&self, message: &str, is_error: bool) {
-        unsafe {
-            util::set_window_text(self.status, message);
-            let _ = is_error;
-        }
-    }
-
-    fn update_mcp_controls(&mut self) {
-        let title = if self.mcp.running {
-            match self.mcp.bind {
-                Some(bind) => format!("MCP {}:{}", bind.ip(), bind.port()),
-                None => "MCP 运行中".to_string(),
-            }
-        } else {
-            "MCP 已停止".to_string()
-        };
-        unsafe { util::set_window_text(self.mcp_button, &title) };
-        let counts = format!(
-            "MCP {} · 已索引 {} 文件 / {} 分块",
-            if self.mcp.running {
-                "运行中"
-            } else {
-                "已停止"
-            },
-            self.mcp.indexed_files,
-            self.mcp.indexed_chunks
-        );
-        if !self.terminating {
-            self.set_status(&counts, false);
-        }
-    }
-
     // ------------------------------------------------------------------
     // Commands / events
     // ------------------------------------------------------------------
-
-    fn send(&self, command: UiCommand) {
-        if let Err(err) = self.bg.commands.try_send(command) {
-            self.set_status(&format!("后台繁忙，请稍后重试: {err}"), true);
-        }
-    }
-
-    fn handle_event(&mut self, event: UiEvent) {
-        match event {
-            UiEvent::WorkspaceReady { root, .. } => {
-                self.root = Some(root);
-                self.update_title();
-                self.set_status("知识库已打开", false);
-            }
-            UiEvent::TreeUpdated(tree) => {
-                self.ingest_tree(tree);
-                self.pending_tree_reload = true;
-                self.pending_search_reload = true;
-                self.update_title();
-            }
-            UiEvent::PageLoaded { record, line } => {
-                let content = record.content.clone();
-                self.current = Some(CurrentPage {
-                    id: record.id,
-                    path: record.path.clone(),
-                    dirty: false,
-                });
-                self.last_saved = Some((record.id, content.clone()));
-                self.suppress_editor_change = true;
-                unsafe { editor::set_text(self.edit, &content) };
-                self.suppress_editor_change = false;
-                unsafe { util::enable(self.save_button, true) };
-                self.update_title();
-                self.pending_select = true;
-                if self.mode != ViewMode::Edit {
-                    self.refresh_preview();
-                }
-                if let Some(line) = line {
-                    self.mode = ViewMode::Split;
-                    self.apply_mode();
-                    unsafe { editor::jump_to_line(self.edit, line) };
-                    unsafe {
-                        let _ = SetFocus(Some(self.edit));
-                    }
-                }
-                self.set_status(&format!("已打开 {}", record.path), false);
-            }
-            UiEvent::PageSaved { id } => {
-                let matches = self.current.as_ref().is_some_and(|p| p.id == id);
-                if matches {
-                    let content = unsafe { editor::text(self.edit) };
-                    let unchanged = self
-                        .last_saved
-                        .as_ref()
-                        .is_some_and(|(saved_id, saved)| *saved_id == id && content == *saved);
-                    if unchanged {
-                        if let Some(page) = self.current.as_mut() {
-                            page.dirty = false;
-                        }
-                        self.update_title();
-                    }
-                    self.set_status("已保存", false);
-                }
-            }
-            UiEvent::SearchResults { query, hits } => {
-                if query != self.search_query {
-                    return;
-                }
-                self.hits = hits;
-                self.pending_search_reload = true;
-                self.show_search_results(!self.hits.is_empty() || !query.trim().is_empty());
-            }
-            UiEvent::McpStatusChanged(status) => {
-                self.mcp = status;
-                self.update_mcp_controls();
-            }
-            UiEvent::IndexStatusChanged(status) => {
-                self.mcp.indexed_files = status.indexed_files;
-                self.mcp.indexed_chunks = status.indexed_chunks;
-                self.index_status = Some(status);
-                self.update_mcp_controls();
-            }
-            UiEvent::Toast { message, is_error } => {
-                self.set_status(&message, is_error);
-            }
-            UiEvent::BotsLoaded(_)
-            | UiEvent::BotDetailLoaded(_)
-            | UiEvent::SecretKeyCreated { .. }
-            | UiEvent::OAuthConsentRequested(_)
-            | UiEvent::ShutdownComplete => {}
-        }
-    }
-
-    fn mark_dirty(&mut self) {
-        if self.suppress_editor_change {
-            return;
-        }
-        if let Some(page) = self.current.as_mut() {
-            if !page.dirty {
-                page.dirty = true;
-                self.update_title();
-            }
-        }
-        if self.mode != ViewMode::Edit {
-            self.refresh_preview();
-        }
-        unsafe { util::enable(self.save_button, self.current.is_some()) };
-    }
-
-    fn save_current(&mut self) {
-        let Some(page) = self.current.as_ref() else {
-            return;
-        };
-        let content = unsafe { editor::text(self.edit) };
-        self.last_saved = Some((page.id, content.clone()));
-        self.send(UiCommand::SavePage {
-            id: page.id,
-            content,
-        });
-        self.set_status("正在保存…", false);
-    }
-
-    fn show_search_results(&self, show: bool) {
-        unsafe {
-            let _ = ShowWindow(self.tree, if show { SW_HIDE } else { SW_SHOW });
-            let _ = ShowWindow(self.list, if show { SW_SHOW } else { SW_HIDE });
-        }
-    }
-
-    fn initiate_shutdown(&mut self) {
-        if self.terminating {
-            return;
-        }
-        self.terminating = true;
-        self.set_status("正在保存并退出…", false);
-        self.send(UiCommand::Shutdown);
-    }
-
-    fn recreate_font(&mut self) {
-        unsafe {
-            let mut old = self.font;
-            util::destroy_font(&mut old);
-        }
-        self.font = unsafe { util::make_font(self.dpi, 14, false) };
-        for hwnd in self.all_controls() {
-            unsafe { util::set_font(hwnd, self.font) };
-        }
-    }
 
     fn all_controls(&self) -> Vec<HWND> {
         let mut controls = vec![
@@ -904,6 +939,190 @@ impl UiState {
 }
 
 // ---------------------------------------------------------------------------
+// Event application (all native calls happen after the RefCell borrow is released)
+// ---------------------------------------------------------------------------
+
+fn apply_event(event: UiEvent) {
+    match event {
+        UiEvent::WorkspaceReady { root, .. } => {
+            with_state_mut(|s| s.root = Some(root));
+            update_title_now();
+            set_status_now("知识库已打开", false);
+        }
+        UiEvent::TreeUpdated(tree) => {
+            with_state_mut(|s| {
+                s.ingest_tree(tree);
+                s.pending_tree_reload = true;
+                s.pending_search_reload = true;
+            });
+            update_title_now();
+        }
+        UiEvent::PageLoaded { record, line } => {
+            let content = record.content.clone();
+            with_state_mut(|s| {
+                s.current = Some(CurrentPage {
+                    id: record.id,
+                    path: record.path.clone(),
+                    dirty: false,
+                });
+                s.last_saved = Some((record.id, content.clone()));
+                s.suppress_editor_change = true;
+                s.pending_select = true;
+                if line.is_some() {
+                    s.mode = ViewMode::Split;
+                }
+            });
+            let edit = with_state(|s| s.edit).unwrap_or_default();
+            unsafe { editor::set_text(edit, &content) };
+            with_state_mut(|s| s.suppress_editor_change = false);
+            let save_button = with_state(|s| s.save_button).unwrap_or_default();
+            unsafe { util::enable(save_button, true) };
+            update_title_now();
+            if with_state(|s| s.mode != ViewMode::Edit).unwrap_or(false) {
+                if let Some(chrome) = chrome_now() {
+                    refresh_preview_ui(chrome);
+                }
+            }
+            if let Some(line) = line {
+                if let Some(chrome) = chrome_now() {
+                    apply_mode_ui(chrome);
+                }
+                unsafe {
+                    editor::jump_to_line(edit, line);
+                    let _ = SetFocus(Some(edit));
+                }
+            }
+            set_status_now(&format!("已打开 {}", record.path), false);
+        }
+        UiEvent::PageSaved { id } => {
+            let Some(edit) = with_state(|s| s.edit) else {
+                return;
+            };
+            let content = unsafe { editor::text(edit) };
+            let matches =
+                with_state(|s| s.current.as_ref().is_some_and(|p| p.id == id)).unwrap_or(false);
+            if matches {
+                let unchanged = with_state(|s| {
+                    s.last_saved
+                        .as_ref()
+                        .is_some_and(|(saved_id, saved)| *saved_id == id && content == *saved)
+                })
+                .unwrap_or(false);
+                if unchanged {
+                    with_state_mut(|s| {
+                        if let Some(page) = s.current.as_mut() {
+                            page.dirty = false;
+                        }
+                    });
+                    update_title_now();
+                }
+                set_status_now("已保存", false);
+            }
+        }
+        UiEvent::SearchResults { query, hits } => {
+            let matches = with_state(|s| s.search_query == query).unwrap_or(false);
+            if !matches {
+                return;
+            }
+            with_state_mut(|s| {
+                s.hits = hits;
+                s.pending_search_reload = true;
+            });
+            let visible = with_state(|s| !s.hits.is_empty() || !s.search_query.trim().is_empty())
+                .unwrap_or(false);
+            show_search_results_now(visible);
+        }
+        UiEvent::McpStatusChanged(status) => {
+            with_state_mut(|s| s.mcp = status);
+            update_mcp_controls_now();
+        }
+        UiEvent::IndexStatusChanged(status) => {
+            with_state_mut(|s| {
+                s.mcp.indexed_files = status.indexed_files;
+                s.mcp.indexed_chunks = status.indexed_chunks;
+                s.index_status = Some(status);
+            });
+            update_mcp_controls_now();
+        }
+        UiEvent::Toast { message, is_error } => {
+            set_status_now(&message, is_error);
+        }
+        UiEvent::BotsLoaded(_)
+        | UiEvent::BotDetailLoaded(_)
+        | UiEvent::SecretKeyCreated { .. }
+        | UiEvent::OAuthConsentRequested(_)
+        | UiEvent::ShutdownComplete => {}
+    }
+}
+
+fn mark_dirty_now() {
+    let Some((suppressed, enabled)) =
+        with_state(|s| (s.suppress_editor_change, s.current.is_some()))
+    else {
+        return;
+    };
+    if suppressed {
+        return;
+    }
+    let changed = with_state_mut(|s| {
+        if let Some(page) = s.current.as_mut() {
+            if !page.dirty {
+                page.dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if changed {
+        update_title_now();
+    }
+    let save_button = with_state(|s| s.save_button).unwrap_or_default();
+    unsafe { util::enable(save_button, enabled) };
+    if with_state(|s| s.mode != ViewMode::Edit).unwrap_or(false) {
+        if let Some(chrome) = chrome_now() {
+            refresh_preview_ui(chrome);
+        }
+    }
+}
+
+fn save_current_now() {
+    let Some((edit, id)) = with_state(|s| s.current.as_ref().map(|p| (s.edit, p.id))).flatten()
+    else {
+        return;
+    };
+    let content = unsafe { editor::text(edit) };
+    with_state_mut(|s| s.last_saved = Some((id, content.clone())));
+    send_command(UiCommand::SavePage { id, content });
+    set_status_now("正在保存…", false);
+}
+
+fn initiate_shutdown_now() {
+    let already = with_state(|s| s.terminating).unwrap_or(true);
+    if already {
+        return;
+    }
+    with_state_mut(|s| s.terminating = true);
+    send_command(UiCommand::Shutdown);
+    set_status_now("正在保存并退出…", false);
+}
+
+fn set_mode_now(mode: ViewMode) {
+    with_state_mut(|s| s.mode = mode);
+    if let Some(chrome) = chrome_now() {
+        apply_mode_ui(chrome);
+    }
+}
+
+fn trigger_reindex_now() {
+    send_command(UiCommand::TriggerReindex);
+    set_status_now("正在重建索引…", false);
+}
+
+// ---------------------------------------------------------------------------
 // Deferred view refresh (sidebar helpers borrow the state themselves)
 // ---------------------------------------------------------------------------
 
@@ -939,26 +1158,24 @@ fn apply_pending_views() {
 }
 
 fn search_changed() {
-    let Some((query, tree, list)) = with_state_mut(|s| {
-        s.search_query = unsafe { util::window_text(s.search_field) };
-        (s.search_query.clone(), s.tree, s.list)
-    }) else {
+    let Some(field) = with_state(|s| s.search_field) else {
         return;
     };
+    let query = unsafe { util::window_text(field) };
+    with_state_mut(|s| s.search_query = query.clone());
     if query.trim().is_empty() {
         with_state_mut(|s| s.hits.clear());
-        unsafe { sidebar::reload_search(list) };
-        with_state(|s| s.show_search_results(false));
+        if let Some(list) = with_state(|s| s.list) {
+            unsafe { sidebar::reload_search(list) };
+        }
+        show_search_results_now(false);
         return;
     }
-    with_state(|s| s.show_search_results(true));
-    with_state_mut(|s| {
-        s.send(UiCommand::Search {
-            query,
-            mode: crate::config::SearchMode::Hybrid,
-        });
+    show_search_results_now(true);
+    send_command(UiCommand::Search {
+        query,
+        mode: crate::config::SearchMode::Hybrid,
     });
-    let _ = tree;
 }
 
 // ---------------------------------------------------------------------------
@@ -1134,7 +1351,9 @@ unsafe extern "system" fn main_wndproc(
             LRESULT(0)
         }
         WM_SIZE => {
-            with_state_mut(|s| unsafe { s.layout() });
+            if let Some(chrome) = chrome_now() {
+                layout_ui(chrome);
+            }
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
@@ -1147,11 +1366,11 @@ unsafe extern "system" fn main_wndproc(
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xffff) as u32;
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
-            with_state_mut(|s| {
-                s.dpi = dpi.max(96);
-                s.recreate_font();
-                unsafe { s.layout() };
-            });
+            with_state_mut(|s| s.dpi = dpi.max(96));
+            recreate_font_now(dpi.max(96));
+            if let Some(chrome) = chrome_now() {
+                layout_ui(chrome);
+            }
             let _ = unsafe {
                 SetWindowPos(
                     hwnd,
@@ -1198,7 +1417,7 @@ unsafe extern "system" fn main_wndproc(
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_CLOSE => {
-            with_state_mut(|s| s.initiate_shutdown());
+            initiate_shutdown_now();
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1226,7 +1445,7 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
         match id {
             ID_SEARCH => search_changed(),
             ID_EDITOR => {
-                let _ = with_state_mut(|s| s.mark_dirty());
+                mark_dirty_now();
             }
             _ => {}
         }
@@ -1241,13 +1460,13 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
         ID_OPEN => unsafe { choose_root(hwnd) },
         ID_NEW_ROOT => unsafe { prompt_new_root(hwnd) },
         ID_SAVE => {
-            let _ = with_state_mut(|s| s.save_current());
+            save_current_now();
         }
         ID_SETTINGS => settings::show(),
         ID_BOTS => bot_dialog::show(),
         ID_REINDEX => trigger_reindex(),
         ID_QUIT => {
-            let _ = with_state_mut(|s| s.initiate_shutdown());
+            let _ = initiate_shutdown_now();
         }
         ID_MODE_EDIT => set_mode(ViewMode::Edit),
         ID_MODE_SPLIT => set_mode(ViewMode::Split),
@@ -1273,17 +1492,23 @@ fn send_to_focus(message: u32, wparam: usize, lparam: isize) {
 }
 
 fn set_mode(mode: ViewMode) {
-    with_state_mut(|s| {
-        s.mode = mode;
-        s.apply_mode();
-    });
+    set_mode_now(mode);
 }
 
 fn trigger_reindex() {
-    with_state_mut(|s| {
-        s.send(UiCommand::TriggerReindex);
-        s.set_status("正在重建索引…", false);
-    });
+    trigger_reindex_now();
+}
+
+fn recreate_font_now(dpi: u32) {
+    let controls = with_state(|s| s.all_controls()).unwrap_or_default();
+    let old = with_state_mut(|s| s.font).unwrap_or_default();
+    let new = unsafe { util::make_font(dpi, 14, false) };
+    for hwnd in controls {
+        unsafe { util::set_font(hwnd, new) };
+    }
+    let mut old = old;
+    unsafe { util::destroy_font(&mut old) };
+    with_state_mut(|s| s.font = new);
 }
 
 /// Menu / context-menu action dispatcher. Runs outside any state borrow for dialog work.
@@ -1298,13 +1523,13 @@ pub(super) fn action_from_menu(id: u16) {
             unsafe { prompt_new_root(hwnd) };
         }
         ID_SAVE => {
-            let _ = with_state_mut(|s| s.save_current());
+            save_current_now();
         }
         ID_SETTINGS => settings::show(),
         ID_BOTS => bot_dialog::show(),
         ID_REINDEX => trigger_reindex(),
         ID_QUIT => {
-            let _ = with_state_mut(|s| s.initiate_shutdown());
+            let _ = initiate_shutdown_now();
         }
         ID_MODE_EDIT => set_mode(ViewMode::Edit),
         ID_MODE_SPLIT => set_mode(ViewMode::Split),
@@ -1336,36 +1561,32 @@ pub(super) fn action_from_menu(id: u16) {
 }
 
 fn selected_node() -> Option<i64> {
-    with_state(|s| {
-        let handle = unsafe {
-            SendMessageW(
-                s.tree,
-                windows::Win32::UI::Controls::TVM_GETNEXTITEM,
-                Some(WPARAM(windows::Win32::UI::Controls::TVGN_CARET as usize)),
-                Some(LPARAM(0)),
-            )
-        };
-        if handle.0 == 0 {
-            return None;
-        }
-        let mut item = windows::Win32::UI::Controls::TVITEMW {
-            mask: windows::Win32::UI::Controls::TVITEM_MASK(
-                windows::Win32::UI::Controls::TVIF_PARAM.0,
-            ),
-            hItem: windows::Win32::UI::Controls::HTREEITEM(handle.0),
-            ..Default::default()
-        };
-        let ok = unsafe {
-            SendMessageW(
-                s.tree,
-                windows::Win32::UI::Controls::TVM_GETITEMW,
-                Some(WPARAM(0)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            )
-        };
-        (ok.0 != 0).then_some(item.lParam.0 as i64)
-    })
-    .flatten()
+    let tree = with_state(|s| s.tree)?;
+    let handle = unsafe {
+        SendMessageW(
+            tree,
+            windows::Win32::UI::Controls::TVM_GETNEXTITEM,
+            Some(WPARAM(windows::Win32::UI::Controls::TVGN_CARET as usize)),
+            Some(LPARAM(0)),
+        )
+    };
+    if handle.0 == 0 {
+        return None;
+    }
+    let mut item = windows::Win32::UI::Controls::TVITEMW {
+        mask: windows::Win32::UI::Controls::TVITEM_MASK(windows::Win32::UI::Controls::TVIF_PARAM.0),
+        hItem: windows::Win32::UI::Controls::HTREEITEM(handle.0),
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SendMessageW(
+            tree,
+            windows::Win32::UI::Controls::TVM_GETITEMW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut item as *mut _ as isize)),
+        )
+    };
+    (ok.0 != 0).then_some(item.lParam.0 as i64)
 }
 
 fn open_outline_node(id: i64) {
@@ -1404,10 +1625,10 @@ pub(super) fn open_page_or_confirm(id: i64, line: Option<u32>) {
         let hwnd = with_state(|s| s.hwnd).unwrap_or_default();
         let response = ask_unsaved(hwnd);
         if response == IDYES {
-            with_state_mut(|s| s.save_current());
-            with_state_mut(|s| s.send(UiCommand::OpenPageAt { id, line }));
+            save_current_now();
+            send_command(UiCommand::OpenPageAt { id, line });
         } else if response == IDNO {
-            with_state_mut(|s| s.send(UiCommand::OpenPageAt { id, line }));
+            send_command(UiCommand::OpenPageAt { id, line });
         } else {
             // Cancel: leave the selection on the current page.
             if let Some((tree, list)) = with_state(|s| (s.tree, s.list)) {
@@ -1415,7 +1636,7 @@ pub(super) fn open_page_or_confirm(id: i64, line: Option<u32>) {
             }
         }
     } else {
-        with_state_mut(|s| s.send(UiCommand::OpenPageAt { id, line }));
+        send_command(UiCommand::OpenPageAt { id, line });
     }
 }
 
@@ -1437,7 +1658,7 @@ unsafe fn choose_root(owner: HWND) {
     let Some(path) = (unsafe { choose_folder(owner) }) else {
         return;
     };
-    with_state_mut(|s| s.send(UiCommand::OpenWorkspace(path)));
+    send_command(UiCommand::OpenWorkspace(path));
 }
 
 pub(super) unsafe fn choose_folder(owner: HWND) -> Option<PathBuf> {
@@ -1473,7 +1694,7 @@ unsafe fn prompt_new_root(owner: HWND) {
     if rel.is_empty() {
         return;
     }
-    with_state_mut(|s| s.send(UiCommand::CreatePage { rel_path: rel }));
+    send_command(UiCommand::CreatePage { rel_path: rel });
 }
 
 unsafe fn prompt_new_child(owner: HWND) {
@@ -1504,7 +1725,7 @@ unsafe fn prompt_new_child(owner: HWND) {
         return;
     }
     let rel = join_rel(&dir, &name);
-    with_state_mut(|s| s.send(UiCommand::CreatePage { rel_path: rel }));
+    send_command(UiCommand::CreatePage { rel_path: rel });
 }
 
 unsafe fn prompt_same_name_home() {
@@ -1528,9 +1749,7 @@ unsafe fn prompt_same_name_home() {
     })
     .flatten();
     match action {
-        Some(Ok(command)) => {
-            let _ = with_state_mut(|s| s.send(command));
-        }
+        Some(Ok(command)) => send_command(command),
         Some(Err(message)) => show_status(message, true),
         None => show_status("请先在目录树中选择一个目录", true),
     }
@@ -1573,7 +1792,7 @@ unsafe fn delete_selected() {
     let prompt = format!("将从磁盘删除页面：{path}");
     let confirmed = unsafe { util::confirm(owner, "确认删除", &prompt) };
     if confirmed {
-        with_state_mut(|s| s.send(UiCommand::DeletePage(target)));
+        send_command(UiCommand::DeletePage(target));
     }
 }
 
@@ -1599,12 +1818,12 @@ fn move_selected(delta: i64) {
     })
     .flatten();
     if let Some(request) = request {
-        with_state_mut(|s| s.send(UiCommand::MoveNode(request)));
+        send_command(UiCommand::MoveNode(request));
     }
 }
 
 fn show_status(message: &str, is_error: bool) {
-    with_state(|s| s.set_status(message, is_error));
+    set_status_now(message, is_error);
 }
 
 // ---------------------------------------------------------------------------
@@ -1789,10 +2008,6 @@ pub(super) unsafe fn prompt_text(
 // Small shared helpers for child windows
 // ---------------------------------------------------------------------------
 
-pub(super) fn send_command(command: UiCommand) {
-    with_state_mut(|s| s.send(command));
-}
-
 pub(super) fn catalog_scope_options() -> Vec<String> {
     with_state(|s| {
         let mut values: Vec<String> = s
@@ -1843,17 +2058,13 @@ pub(super) fn current_mcp_running() -> bool {
 }
 
 pub(super) fn set_auto_start(auto_start: bool) {
-    with_state_mut(|s| {
-        s.auto_start = auto_start;
-        s.send(UiCommand::SetMcpAutoStart(auto_start));
-    });
+    with_state_mut(|s| s.auto_start = auto_start);
+    send_command(UiCommand::SetMcpAutoStart(auto_start));
 }
 
 pub(super) fn set_mcp_port(port: u16) {
-    with_state_mut(|s| {
-        s.preferred_port = port;
-        s.send(UiCommand::UpdateMcpPort(port));
-    });
+    with_state_mut(|s| s.preferred_port = port);
+    send_command(UiCommand::UpdateMcpPort(port));
 }
 
 pub(super) fn reindex() {

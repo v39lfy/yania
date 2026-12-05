@@ -309,11 +309,13 @@ impl AppController {
                 self.save_preferences(root, bind, auto_start);
                 if auto_start {
                     if let Err(err) = self.start_mcp().await {
+                        tracing::warn!(error = %err, "MCP auto-start failed");
                         self.toast(format!("MCP 启动失败: {err}"), true);
                     }
                 }
             }
             Err(err) => {
+                tracing::warn!(error = %err, "opening GUI workspace failed");
                 self.toast(format!("打开知识库失败: {err}"), true);
             }
         }

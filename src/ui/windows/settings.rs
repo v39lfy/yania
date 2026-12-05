@@ -94,7 +94,7 @@ unsafe fn create() {
     unsafe { util::set_checked(auto_check, super::auto_start_enabled()) };
     let port_caption = unsafe { util::static_text(hwnd, "MCP 端口", 3, font) };
     let port_edit = unsafe { util::edit(hwnd, "", 12, font, false) };
-    let port = super::current_port().unwrap_or(8765);
+    let port = super::current_port().unwrap_or_else(crate::ui::default_mcp_port);
     unsafe { util::set_window_text(port_edit, &port.to_string()) };
     let apply_port = unsafe { util::button(hwnd, "应用端口", 13, font) };
     let reindex = unsafe { util::button(hwnd, "立即重建索引", 14, font) };
@@ -132,17 +132,24 @@ unsafe fn create() {
 }
 
 fn refresh() {
-    SETTINGS.with(|cell| {
-        if let Some(state) = cell.borrow().as_ref() {
-            unsafe {
-                util::set_window_text(state.root_label, &super::root_label());
-                util::set_checked(state.auto_check, super::auto_start_enabled());
-                if let Some(port) = super::current_port() {
-                    util::set_window_text(state.port_edit, &port.to_string());
-                }
-            }
-        }
+    let handles = SETTINGS.with(|cell| {
+        let borrow = cell.borrow();
+        let state = borrow.as_ref()?;
+        Some((state.root_label, state.port_edit, state.auto_check))
     });
+    let Some((root_label, port_edit, auto_check)) = handles else {
+        return;
+    };
+    let root = super::root_label();
+    let port = super::current_port();
+    let auto = super::auto_start_enabled();
+    unsafe {
+        util::set_window_text(root_label, &root);
+        if let Some(port) = port {
+            util::set_window_text(port_edit, &port.to_string());
+        }
+        util::set_checked(auto_check, auto);
+    }
 }
 
 unsafe extern "system" fn settings_wndproc(
@@ -163,21 +170,18 @@ unsafe extern "system" fn settings_wndproc(
                     }
                 },
                 11 => {
-                    let checked = SETTINGS.with(|cell| {
-                        cell.borrow()
-                            .as_ref()
-                            .map(|s| unsafe { util::is_checked(s.auto_check) })
-                            .unwrap_or(false)
-                    });
+                    let check =
+                        SETTINGS.with(|cell| cell.borrow().as_ref().map(|state| state.auto_check));
+                    let checked = check
+                        .map(|check| unsafe { util::is_checked(check) })
+                        .unwrap_or(false);
                     super::set_auto_start(checked);
                     update_status(hwnd, "已更新自动启动设置", false);
                 }
                 13 => {
-                    let port = SETTINGS.with(|cell| {
-                        cell.borrow()
-                            .as_ref()
-                            .and_then(|s| unsafe { util::port_from_field(s.port_edit) })
-                    });
+                    let field =
+                        SETTINGS.with(|cell| cell.borrow().as_ref().map(|state| state.port_edit));
+                    let port = field.and_then(|field| unsafe { util::port_from_field(field) });
                     match port {
                         Some(port) => {
                             super::set_mcp_port(port);
@@ -215,12 +219,11 @@ unsafe extern "system" fn settings_wndproc(
 }
 
 fn update_status(hwnd: HWND, message: &str, is_error: bool) {
-    SETTINGS.with(|cell| {
-        if let Some(state) = cell.borrow().as_ref() {
-            unsafe {
-                util::set_window_text(state.status, message);
-            }
+    let status = SETTINGS.with(|cell| cell.borrow().as_ref().map(|state| state.status));
+    if let Some(status) = status {
+        unsafe {
+            util::set_window_text(status, message);
         }
-    });
+    }
     let _ = (hwnd, is_error);
 }

@@ -108,69 +108,69 @@ pub fn handle_event(event: &UiEvent) {
                     .unwrap_or(state.mcp_port);
                 state.indexed_files = status.indexed_files;
                 state.indexed_chunks = status.indexed_chunks;
-                state.update_mcp(status.indexed_files, status.indexed_chunks);
             });
+            refresh_labels();
         }
         _ => {}
     }
 }
 
 fn on_bots_loaded(bots: Vec<BotInfo>) {
+    let selected = with_bot(|state| state.detail.as_ref().map(|detail| detail.bot.id)).flatten();
+    let detail_id = selected;
+    let still_there = selected.is_some_and(|id| bots.iter().any(|bot| bot.id == id));
+    let next = if still_there {
+        selected
+    } else {
+        bots.first().map(|bot| bot.id)
+    };
+    let clear_detail = detail_id.is_some_and(|id| !bots.iter().any(|bot| bot.id == id));
     with_bot_mut(|state| {
         state.bots = bots;
-        state.bot_table.reloadData();
-        if let Some(detail) = state.detail.as_ref() {
-            if !state.bots.iter().any(|b| b.id == detail.bot.id) {
-                state.detail = None;
-                state.pending_rules.clear();
-                state
-                    .bot_heading
-                    .setStringValue(&NSString::from_str("未选择 Bot"));
-                state.reload_all();
-            }
-        }
-        if state.detail.is_none() {
-            if let Some(first) = state.bots.first().map(|b| b.id) {
-                select_bot_row(&state.bot_table, first);
-                send_command(UiCommand::LoadBotDetail(first));
-            }
+        if clear_detail {
+            state.detail = None;
+            state.pending_rules.clear();
         }
     });
+    refresh_bot_list();
+    if clear_detail {
+        set_heading("未选择 Bot");
+        reload_all_ui();
+    }
+    if with_bot(|state| state.detail.is_none()).unwrap_or(false) {
+        if let Some(first) = next {
+            send_command(UiCommand::LoadBotDetail(first));
+        }
+    }
 }
 
 fn on_detail_loaded(detail: BotDetail) {
+    let heading = format!(
+        "{}  ·  {}",
+        detail.bot.name,
+        if detail.bot.disabled {
+            "已禁用"
+        } else {
+            "已启用"
+        }
+    );
     with_bot_mut(|state| {
-        let id = detail.bot.id;
         state.pending_rules = detail.rules.clone();
-        state
-            .bot_heading
-            .setStringValue(&NSString::from_str(&format!(
-                "{}  ·  {}",
-                detail.bot.name,
-                if detail.bot.disabled {
-                    "已禁用"
-                } else {
-                    "已启用"
-                }
-            )));
         state.detail = Some(detail);
-        state.suppress_selection = true;
-        select_bot_row(&state.bot_table, id);
-        state.suppress_selection = false;
-        state.reload_all();
     });
+    set_heading(&heading);
+    refresh_bot_list();
+    reload_all_ui();
 }
 
-fn select_bot_row(table: &NSTableView, bot_id: i64) {
-    let row = with_bot(|state| {
-        state
-            .bots
-            .iter()
-            .position(|bot| bot.id == bot_id)
-            .map(|index| index as NSInteger)
-    })
-    .flatten()
-    .unwrap_or(-1);
+fn set_heading(text: &str) {
+    let Some(heading) = with_bot(|state| state.bot_heading.clone()) else {
+        return;
+    };
+    heading.setStringValue(&NSString::from_str(text));
+}
+
+fn select_bot_row(table: &NSTableView, row: NSInteger) {
     if row >= 0 {
         table.selectRowIndexes_byExtendingSelection(
             &objc2_foundation::NSIndexSet::indexSetWithIndex(row as usize),
@@ -180,11 +180,110 @@ fn select_bot_row(table: &NSTableView, bot_id: i64) {
     }
 }
 
+/// Rebuild both the Bot list and the selected row without holding `BOT_STATE` across AppKit.
+fn refresh_bot_list() {
+    let Some((table, bots, selected)) = with_bot(|state| {
+        (
+            state.bot_table.clone(),
+            state.bots.clone(),
+            state.detail.as_ref().map(|detail| detail.bot.id),
+        )
+    }) else {
+        return;
+    };
+    table.reloadData();
+    let row = selected
+        .and_then(|id| bots.iter().position(|bot| bot.id == id))
+        .map(|index| index as NSInteger)
+        .unwrap_or(-1);
+    with_bot_mut(|state| state.suppress_selection = true);
+    select_bot_row(&table, row);
+    with_bot_mut(|state| state.suppress_selection = false);
+}
+
+/// Reload all three table views and labels after replacing their backing data.
+fn reload_all_ui() {
+    let Some((rules, keys, tokens, key_status, token_status, detail)) = with_bot(|state| {
+        (
+            state.rules_table.clone(),
+            state.keys_table.clone(),
+            state.tokens_table.clone(),
+            state.key_status.clone(),
+            state.token_status.clone(),
+            state.detail.clone(),
+        )
+    }) else {
+        return;
+    };
+    rules.reloadData();
+    keys.reloadData();
+    tokens.reloadData();
+    if let Some(detail) = detail {
+        key_status.setStringValue(&NSString::from_str(&format!(
+            "{} 个密钥 · {} 个 OAuth 令牌",
+            detail.secret_keys.len(),
+            detail.tokens.len()
+        )));
+        token_status.setStringValue(&NSString::from_str(&format!(
+            "{} 个令牌",
+            detail.tokens.len()
+        )));
+    } else {
+        key_status.setStringValue(&NSString::from_str("未选择 Bot"));
+        token_status.setStringValue(&NSString::from_str("未选择 Bot"));
+    }
+}
+
 fn refresh_labels() {
-    with_bot_mut(|state| {
-        let (files, chunks) = (state.indexed_files, state.indexed_chunks);
-        state.update_mcp(files, chunks);
-    });
+    let Some((
+        running,
+        port,
+        files,
+        chunks,
+        mcp_label,
+        start_button,
+        address_label,
+        counts_label,
+        toggle_button,
+    )) = with_bot(|state| {
+        (
+            state.mcp_running,
+            state.mcp_port,
+            state.indexed_files,
+            state.indexed_chunks,
+            state.mcp_label.clone(),
+            state.start_button.clone(),
+            state.address_label.clone(),
+            state.counts_label.clone(),
+            state.toggle_button.clone(),
+        )
+    })
+    else {
+        return;
+    };
+    mcp_label.setStringValue(&NSString::from_str(if running {
+        "MCP 运行中"
+    } else {
+        "MCP 已停止"
+    }));
+    let color = if running {
+        NSColor::systemGreenColor()
+    } else {
+        NSColor::secondaryLabelColor()
+    };
+    mcp_label.setTextColor(Some(&color));
+    start_button.setTitle(&NSString::from_str(if running {
+        "停止 MCP"
+    } else {
+        "启动 MCP"
+    }));
+    address_label.setStringValue(&NSString::from_str(&endpoint(running, port)));
+    counts_label.setStringValue(&NSString::from_str(&format!(
+        "已索引 {files} 文件 / {chunks} 分块"
+    )));
+    if running {
+        toggle_button.setEnabled(true);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -219,7 +318,10 @@ impl BotState {
         let mcp_label = label(mtm, "MCP 已停止", 16.0, 634.0, 170.0, true);
         content.addSubview(&mcp_label);
         let address_label = NSTextField::labelWithString(
-            &NSString::from_str(&endpoint(false, current_port().unwrap_or(8787))),
+            &NSString::from_str(&endpoint(
+                false,
+                current_port().unwrap_or_else(crate::ui::default_mcp_port),
+            )),
             mtm,
         );
         address_label.setFrame(NSRect::new(
@@ -548,66 +650,11 @@ impl BotState {
             detail: None,
             pending_rules: Vec::new(),
             mcp_running: current_mcp_running(),
-            mcp_port: current_port().unwrap_or(8787),
+            mcp_port: current_port().unwrap_or_else(crate::ui::default_mcp_port),
             indexed_files: 0,
             indexed_chunks: 0,
             suppress_selection: false,
         })
-    }
-
-    fn update_mcp(&mut self, files: usize, chunks: usize) {
-        self.mcp_label
-            .setStringValue(&NSString::from_str(if self.mcp_running {
-                "MCP 运行中"
-            } else {
-                "MCP 已停止"
-            }));
-        let color = if self.mcp_running {
-            NSColor::systemGreenColor()
-        } else {
-            NSColor::secondaryLabelColor()
-        };
-        self.mcp_label.setTextColor(Some(&color));
-        self.start_button
-            .setTitle(&NSString::from_str(if self.mcp_running {
-                "停止 MCP"
-            } else {
-                "启动 MCP"
-            }));
-        let endpoint = endpoint(self.mcp_running, self.mcp_port);
-        self.address_label
-            .setStringValue(&NSString::from_str(&endpoint));
-        self.counts_label
-            .setStringValue(&NSString::from_str(&format!(
-                "已索引 {} 文件 / {} 分块",
-                files, chunks
-            )));
-        if self.mcp_running {
-            self.toggle_button.setEnabled(true);
-        }
-    }
-
-    fn reload_all(&mut self) {
-        self.rules_table.reloadData();
-        self.keys_table.reloadData();
-        self.tokens_table.reloadData();
-        if let Some(detail) = self.detail.as_ref() {
-            self.key_status.setStringValue(&NSString::from_str(&format!(
-                "{} 个密钥 · {} 个 OAuth 令牌",
-                detail.secret_keys.len(),
-                detail.tokens.len()
-            )));
-            self.token_status
-                .setStringValue(&NSString::from_str(&format!(
-                    "{} 个令牌",
-                    detail.tokens.len()
-                )));
-        } else {
-            self.key_status
-                .setStringValue(&NSString::from_str("未选择 Bot"));
-            self.token_status
-                .setStringValue(&NSString::from_str("未选择 Bot"));
-        }
     }
 }
 
@@ -642,21 +689,17 @@ fn prompt_new_bot() {
 }
 
 fn toggle_selected_bot() {
-    with_bot_mut(|state| {
-        let Some(detail) = state.detail.as_ref() else {
-            state
-                .bot_heading
-                .setStringValue(&NSString::from_str("请先选择 Bot"));
-            return;
-        };
-        let id = detail.bot.id;
-        let disabled = detail.bot.disabled;
-        send_command(UiCommand::UpdateBot {
-            bot_id: id,
-            name: None,
-            description: None,
-            disabled: Some(!disabled),
-        });
+    let Some((id, disabled)) =
+        with_bot(|state| state.detail.as_ref().map(|d| (d.bot.id, d.bot.disabled))).flatten()
+    else {
+        show_status("请先选择 Bot", true);
+        return;
+    };
+    send_command(UiCommand::UpdateBot {
+        bot_id: id,
+        name: None,
+        description: None,
+        disabled: Some(!disabled),
     });
 }
 
@@ -677,8 +720,8 @@ fn delete_selected_bot() {
         with_bot_mut(|state| {
             state.detail = None;
             state.pending_rules.clear();
-            state.reload_all();
         });
+        reload_all_ui();
         send_command(UiCommand::DeleteBot(id));
     }
 }
@@ -686,18 +729,18 @@ fn delete_selected_bot() {
 fn toggle_mcp() {
     let running = with_bot(|state| state.mcp_running).unwrap_or(false);
     send_command(UiCommand::ToggleMcpServer(!running));
-    with_bot_mut(|state| {
-        state.start_button.setTitle(&NSString::from_str(if running {
+    if let Some(button) = with_bot(|state| state.start_button.clone()) {
+        button.setTitle(&NSString::from_str(if running {
             "正在停止…"
         } else {
             "正在启动…"
         }));
-    });
+    }
 }
 
 fn copy_endpoint() {
     let text = with_bot(|state| endpoint(state.mcp_running, state.mcp_port))
-        .unwrap_or_else(|| "http://127.0.0.1:8787/mcp".to_string());
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", crate::ui::default_mcp_port()));
     let pasteboard = NSPasteboard::generalPasteboard();
     pasteboard.clearContents();
     let _ = pasteboard.setString_forType(&NSString::from_str(&text), unsafe {
@@ -706,175 +749,198 @@ fn copy_endpoint() {
     show_status("MCP 地址已复制到剪贴板", false);
 }
 
-fn effect_selected() -> Effect {
-    with_bot(|state| {
-        if state.effect_popup.indexOfSelectedItem() == 1 {
-            Effect::Deny
-        } else {
-            Effect::Allow
-        }
-    })
-    .unwrap_or(Effect::Allow)
+fn on_effect_changed() {
+    let Some((deny, read_check, write_check, delete_check)) = with_bot(|state| {
+        (
+            state.effect_popup.indexOfSelectedItem() == 1,
+            state.read_check.clone(),
+            state.write_check.clone(),
+            state.delete_check.clone(),
+        )
+    }) else {
+        return;
+    };
+    read_check.setState(NSControlStateValueOn);
+    write_check.setState(if deny {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    delete_check.setState(if deny {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
 }
 
-fn on_effect_changed() {
-    with_bot(|state| {
-        let deny = state.effect_popup.indexOfSelectedItem() == 1;
-        state.read_check.setState(NSControlStateValueOn);
-        state.write_check.setState(if deny {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
-        state.delete_check.setState(if deny {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
-    });
+fn set_acl_status(text: &str) {
+    let Some(status) = with_bot(|state| state.acl_status.clone()) else {
+        return;
+    };
+    status.setStringValue(&NSString::from_str(text));
+}
+
+fn set_key_status(text: &str) {
+    let Some(status) = with_bot(|state| state.key_status.clone()) else {
+        return;
+    };
+    status.setStringValue(&NSString::from_str(text));
 }
 
 fn add_rule() {
+    let Some((has_detail, effect_popup, scope_combo, read_check, write_check, delete_check, table)) =
+        with_bot(|state| {
+            (
+                state.detail.is_some(),
+                state.effect_popup.clone(),
+                state.scope_combo.clone(),
+                state.read_check.clone(),
+                state.write_check.clone(),
+                state.delete_check.clone(),
+                state.rules_table.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    if !has_detail {
+        set_acl_status("请先选择 Bot");
+        return;
+    }
+    let effect = if effect_popup.indexOfSelectedItem() == 1 {
+        Effect::Deny
+    } else {
+        Effect::Allow
+    };
+    let scope_text = scope_combo.stringValue().to_string();
+    let mut can_read = read_check.state() == NSControlStateValueOn;
+    let mut can_write = write_check.state() == NSControlStateValueOn;
+    let mut can_delete = delete_check.state() == NSControlStateValueOn;
+    let scope = scope_for_text(&scope_text);
+    if effect == Effect::Deny {
+        can_read = true;
+        can_write = true;
+        can_delete = true;
+    } else if !can_read && !can_write && !can_delete {
+        can_read = true;
+    }
     with_bot_mut(|state| {
-        if state.detail.is_none() {
-            state
-                .acl_status
-                .setStringValue(&NSString::from_str("请先选择 Bot"));
-            return;
-        }
-        let effect = effect_selected();
-        let scope_text = state.scope_combo.stringValue().to_string();
-        let scope = scope_for_text(&scope_text);
-        let mut can_read = state.read_check.state() == NSControlStateValueOn;
-        let mut can_write = state.write_check.state() == NSControlStateValueOn;
-        let mut can_delete = state.delete_check.state() == NSControlStateValueOn;
-        if effect == Effect::Deny {
-            can_read = true;
-            can_write = true;
-            can_delete = true;
-        } else if !can_read && !can_write && !can_delete {
-            can_read = true;
-        }
         state.pending_rules.push(AclRule::with_effect(
             effect, scope, can_read, can_write, can_delete,
         ));
-        state.rules_table.reloadData();
-        state
-            .acl_status
-            .setStringValue(&NSString::from_str("已添加规则，点击“保存规则”写入"));
     });
+    table.reloadData();
+    set_acl_status("已添加规则，点击“保存规则”写入");
 }
 
 fn remove_rule() {
+    let Some(table) = with_bot(|state| state.rules_table.clone()) else {
+        return;
+    };
+    let Some(row) = selected_row(&table) else {
+        set_acl_status("请选择要移除的规则");
+        return;
+    };
     with_bot_mut(|state| {
-        let Some(row) = selected_row(&state.rules_table) else {
-            state
-                .acl_status
-                .setStringValue(&NSString::from_str("请选择要移除的规则"));
-            return;
-        };
         if row < state.pending_rules.len() {
             state.pending_rules.remove(row);
-            state.rules_table.reloadData();
-            state
-                .acl_status
-                .setStringValue(&NSString::from_str("已移除规则（尚未保存）"));
         }
     });
+    table.reloadData();
+    set_acl_status("已移除规则（尚未保存）");
 }
 
 fn save_rules() {
-    with_bot_mut(|state| {
-        let Some(detail) = state.detail.as_ref() else {
-            state
-                .acl_status
-                .setStringValue(&NSString::from_str("请先选择 Bot"));
-            return;
-        };
-        send_command(UiCommand::SaveBotAcl {
-            bot_id: detail.bot.id,
-            rules: state.pending_rules.clone(),
-        });
-        state
-            .acl_status
-            .setStringValue(&NSString::from_str("正在保存规则…"));
-    });
+    let Some((bot_id, rules)) =
+        with_bot(|state| Some((state.detail.as_ref()?.bot.id, state.pending_rules.clone())))
+            .flatten()
+    else {
+        set_acl_status("请先选择 Bot");
+        return;
+    };
+    send_command(UiCommand::SaveBotAcl { bot_id, rules });
+    set_acl_status("正在保存规则…");
 }
 
 fn create_key() {
-    with_bot_mut(|state| {
-        let Some(detail) = state.detail.as_ref() else {
-            state
-                .key_status
-                .setStringValue(&NSString::from_str("请先选择 Bot"));
-            return;
-        };
-        let name = state.key_name.stringValue().to_string();
-        let name = if name.trim().is_empty() {
-            "default".to_string()
-        } else {
-            name
-        };
-        send_command(UiCommand::CreateBotKey {
-            bot_id: detail.bot.id,
-            name,
-        });
-        state
-            .key_status
-            .setStringValue(&NSString::from_str("正在生成密钥…"));
+    let Some((detail_id, key_name, key_status)) = with_bot(|state| {
+        Some((
+            state.detail.as_ref()?.bot.id,
+            state.key_name.clone(),
+            state.key_status.clone(),
+        ))
+    })
+    .flatten() else {
+        set_key_status("请先选择 Bot");
+        return;
+    };
+    let name = key_name.stringValue().to_string();
+    let name = if name.trim().is_empty() {
+        "default".to_string()
+    } else {
+        name
+    };
+    send_command(UiCommand::CreateBotKey {
+        bot_id: detail_id,
+        name,
     });
+    key_status.setStringValue(&NSString::from_str("正在生成密钥…"));
 }
 
 fn revoke_key() {
-    with_bot_mut(|state| {
-        let Some(detail) = state.detail.as_ref() else {
-            state
-                .key_status
-                .setStringValue(&NSString::from_str("请先选择 Bot"));
-            return;
-        };
-        let bot_id = detail.bot.id;
-        let Some(row) = selected_row(&state.keys_table) else {
-            state
-                .key_status
-                .setStringValue(&NSString::from_str("请选择要撤销的密钥"));
-            return;
-        };
-        let Some(key) = detail.secret_keys.get(row) else {
-            return;
-        };
-        let key_id = key.id;
-        send_command(UiCommand::RevokeBotKey { bot_id, key_id });
-        state
-            .key_status
-            .setStringValue(&NSString::from_str("正在撤销密钥…"));
+    let Some((table, status, detail)) = with_bot(|state| {
+        (
+            state.keys_table.clone(),
+            state.key_status.clone(),
+            state.detail.clone(),
+        )
+    }) else {
+        return;
+    };
+    let Some(detail) = detail else {
+        status.setStringValue(&NSString::from_str("请先选择 Bot"));
+        return;
+    };
+    let Some(row) = selected_row(&table) else {
+        status.setStringValue(&NSString::from_str("请选择要撤销的密钥"));
+        return;
+    };
+    let Some(key) = detail.secret_keys.get(row) else {
+        return;
+    };
+    send_command(UiCommand::RevokeBotKey {
+        bot_id: detail.bot.id,
+        key_id: key.id,
     });
+    status.setStringValue(&NSString::from_str("正在撤销密钥…"));
 }
 
 fn revoke_token() {
-    with_bot_mut(|state| {
-        let Some(detail) = state.detail.as_ref() else {
-            state
-                .token_status
-                .setStringValue(&NSString::from_str("请先选择 Bot"));
-            return;
-        };
-        let bot_id = detail.bot.id;
-        let Some(row) = selected_row(&state.tokens_table) else {
-            state
-                .token_status
-                .setStringValue(&NSString::from_str("请选择要撤销的令牌"));
-            return;
-        };
-        let Some(token) = detail.tokens.get(row) else {
-            return;
-        };
-        let token_id = token.id;
-        send_command(UiCommand::RevokeBotToken { bot_id, token_id });
-        state
-            .token_status
-            .setStringValue(&NSString::from_str("正在撤销令牌…"));
+    let Some((table, status, detail)) = with_bot(|state| {
+        (
+            state.tokens_table.clone(),
+            state.token_status.clone(),
+            state.detail.clone(),
+        )
+    }) else {
+        return;
+    };
+    let Some(detail) = detail else {
+        status.setStringValue(&NSString::from_str("请先选择 Bot"));
+        return;
+    };
+    let Some(row) = selected_row(&table) else {
+        status.setStringValue(&NSString::from_str("请选择要撤销的令牌"));
+        return;
+    };
+    let Some(token) = detail.tokens.get(row) else {
+        return;
+    };
+    send_command(UiCommand::RevokeBotToken {
+        bot_id: detail.bot.id,
+        token_id: token.id,
     });
+    status.setStringValue(&NSString::from_str("正在撤销令牌…"));
 }
 
 fn show_one_time_key(plaintext: &str) {
@@ -1035,21 +1101,25 @@ define_class!(
     unsafe impl NSTableViewDelegate for BotListSource {
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn tableViewSelectionDidChange(&self, _notification: &objc2_foundation::NSNotification) {
-            with_bot_mut(|state| {
-                if state.suppress_selection {
-                    return;
-                }
-                let row = state.bot_table.selectedRow();
-                if row < 0 {
-                    return;
-                }
-                if let Some(bot) = state.bots.get(row as usize) {
-                    let id = bot.id;
-                    if state.detail.as_ref().map(|d| d.bot.id) != Some(id) {
-                        send_command(UiCommand::LoadBotDetail(id));
-                    }
-                }
-            });
+            if with_bot(|state| state.suppress_selection).unwrap_or(true) {
+                return;
+            }
+            let Some(table) = with_bot(|state| state.bot_table.clone()) else {
+                return;
+            };
+            let row = table.selectedRow();
+            if row < 0 {
+                return;
+            }
+            let id = with_bot(|state| state.bots.get(row as usize).map(|bot| bot.id)).flatten();
+            let Some(id) = id else {
+                return;
+            };
+            let current =
+                with_bot(|state| state.detail.as_ref().map(|detail| detail.bot.id)).flatten();
+            if current != Some(id) {
+                send_command(UiCommand::LoadBotDetail(id));
+            }
         }
     }
 );

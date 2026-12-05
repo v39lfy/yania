@@ -49,24 +49,28 @@ pub fn show() {
 }
 
 fn refresh() {
-    SETTINGS.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(state) = borrow.as_ref() else {
-            return;
-        };
-        state
-            .root_label
-            .setStringValue(&NSString::from_str(&super::root_label()));
-        if let Some(port) = current_port() {
-            state
-                .port_field
-                .setStringValue(&NSString::from_str(&port.to_string()));
-        }
-        state.auto_check.setState(if auto_start_enabled() {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
+    let Some((root_label, port_field, auto_check)) = SETTINGS.with(|cell| {
+        cell.borrow().as_ref().map(|state| {
+            (
+                state.root_label.clone(),
+                state.port_field.clone(),
+                state.auto_check.clone(),
+            )
+        })
+    }) else {
+        return;
+    };
+    let root = super::root_label();
+    let port = current_port();
+    let auto = auto_start_enabled();
+    root_label.setStringValue(&NSString::from_str(&root));
+    if let Some(port) = port {
+        port_field.setStringValue(&NSString::from_str(&port.to_string()));
+    }
+    auto_check.setState(if auto {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
     });
 }
 
@@ -114,7 +118,11 @@ impl SettingsState {
         let port_title = label(mtm, "MCP 端口（仅监听 127.0.0.1）", 16.0, 168.0, 320.0);
         content.addSubview(&port_title);
         let port_field = NSTextField::textFieldWithString(
-            &NSString::from_str(&current_port().unwrap_or(8787).to_string()),
+            &NSString::from_str(
+                &current_port()
+                    .unwrap_or_else(crate::ui::default_mcp_port)
+                    .to_string(),
+            ),
             mtm,
         );
         port_field.setFrame(NSRect::new(
@@ -175,16 +183,16 @@ impl SettingsState {
             status,
         })
     }
+}
 
-    fn set_status(&self, message: &str, is_error: bool) {
-        self.status.setStringValue(&NSString::from_str(message));
-        let color = if is_error {
-            NSColor::systemRedColor()
-        } else {
-            NSColor::secondaryLabelColor()
-        };
-        self.status.setTextColor(Some(&color));
-    }
+fn set_status_field(status: &NSTextField, message: &str, is_error: bool) {
+    status.setStringValue(&NSString::from_str(message));
+    let color = if is_error {
+        NSColor::systemRedColor()
+    } else {
+        NSColor::secondaryLabelColor()
+    };
+    status.setTextColor(Some(&color));
 }
 
 fn label(mtm: MainThreadMarker, text: &str, x: f64, y: f64, width: f64) -> Retained<NSTextField> {
@@ -233,29 +241,30 @@ fn choose_root() {
 }
 
 fn apply_port() {
-    SETTINGS.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(state) = borrow.as_ref() else {
-            return;
-        };
-        let text = state.port_field.stringValue().to_string();
-        match text.trim().parse::<u16>() {
-            Ok(port) if port > 0 => {
-                set_mcp_port(port);
-                state.set_status("端口已更新，MCP 正在按新端口重启", false);
-            }
-            _ => state.set_status("端口必须是 1-65535 的整数", true),
+    let Some((port_field, status)) = SETTINGS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|state| (state.port_field.clone(), state.status.clone()))
+    }) else {
+        return;
+    };
+    let text = port_field.stringValue().to_string();
+    match text.trim().parse::<u16>() {
+        Ok(port) if port > 0 => {
+            set_mcp_port(port);
+            set_status_field(&status, "端口已更新，MCP 正在按新端口重启", false);
         }
-    });
+        _ => set_status_field(&status, "端口必须是 1-65535 的整数", true),
+    }
 }
 
 fn toggle_auto() {
-    let enabled = SETTINGS.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|state| state.auto_check.state() == NSControlStateValueOn)
-            .unwrap_or(false)
-    });
+    let Some(auto_check) =
+        SETTINGS.with(|cell| cell.borrow().as_ref().map(|s| s.auto_check.clone()))
+    else {
+        return;
+    };
+    let enabled = auto_check.state() == NSControlStateValueOn;
     set_auto_start(enabled);
     show_status(
         if enabled {
@@ -291,12 +300,13 @@ define_class!(
                 2 => apply_port(),
                 3 => toggle_auto(),
                 4 => {
-                    super::reindex();
-                    SETTINGS.with(|cell| {
-                        if let Some(state) = cell.borrow().as_ref() {
-                            state.set_status("已提交重建索引任务", false);
-                        }
+                    let status = SETTINGS.with(|cell| {
+                        cell.borrow().as_ref().map(|state| state.status.clone())
                     });
+                    super::reindex();
+                    if let Some(status) = status {
+                        set_status_field(&status, "已提交重建索引任务", false);
+                    }
                 }
                 _ => {}
             }

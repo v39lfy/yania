@@ -19,7 +19,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize, NSString};
 
 use crate::auth::policy::{AclRule, Effect, ScopeType};
-use crate::ui::{ConsentBotInfo, ConsentPromptData, UiBotChoice};
+use crate::ui::{ConsentPromptData, UiBotChoice};
 
 use super::{catalog_scope_options, resolve_consent, scope_for_text, sidebar};
 
@@ -266,6 +266,7 @@ impl ConsentState {
             status,
         };
         state.load_selected_mode();
+        state.rules_table.reloadData();
         Some(state)
     }
 
@@ -292,13 +293,6 @@ impl ConsentState {
             self.status
                 .setStringValue(&NSString::from_str("将创建新 Bot，请添加至少一条授权规则"));
         }
-        self.rules_table.reloadData();
-    }
-
-    fn selected_existing_bot(&self) -> Option<&ConsentBotInfo> {
-        self.data
-            .bots
-            .get(self.bot_popup.indexOfSelectedItem().max(0) as usize)
     }
 }
 
@@ -372,108 +366,191 @@ fn label(
     field
 }
 
+fn reload_rules_ui() {
+    let Some(table) = with_consent(|state| state.rules_table.clone()) else {
+        return;
+    };
+    table.reloadData();
+}
+
+/// Re-read the mode/bot popups and repopulate the rule table without holding `CONSENT` across
+/// any AppKit control access.
+fn load_selected_mode_ui() {
+    let Some((mode_popup, bot_popup, name_field, status, rules_table)) = with_consent(|state| {
+        (
+            state.mode_popup.clone(),
+            state.bot_popup.clone(),
+            state.name_field.clone(),
+            state.status.clone(),
+            state.rules_table.clone(),
+        )
+    }) else {
+        return;
+    };
+    let existing = mode_popup.indexOfSelectedItem() == 1;
+    name_field.setHidden(existing);
+    bot_popup.setHidden(!existing);
+    let index = bot_popup.indexOfSelectedItem().max(0) as usize;
+    let (pending, message) = with_consent(|state| {
+        if existing {
+            match state.data.bots.get(index) {
+                Some(bot) => (
+                    bot.rules.clone(),
+                    format!(
+                        "已载入 {} 的 {} 条现有规则；未修改即原样保留",
+                        bot.bot.name,
+                        bot.rules.len()
+                    ),
+                ),
+                None => (Vec::new(), "没有可用的现有 Bot".to_string()),
+            }
+        } else {
+            (
+                Vec::new(),
+                "将创建新 Bot，请添加至少一条授权规则".to_string(),
+            )
+        }
+    })
+    .unwrap_or_default();
+    with_consent_mut(|state| state.pending_rules = pending);
+    status.setStringValue(&NSString::from_str(&message));
+    rules_table.reloadData();
+}
+
 fn on_mode_changed() {
-    with_consent_mut(|state| state.load_selected_mode());
+    load_selected_mode_ui();
 }
 
 fn on_bot_changed() {
-    with_consent_mut(|state| state.load_selected_mode());
+    load_selected_mode_ui();
 }
 
 fn on_effect_changed() {
-    with_consent(|state| {
-        let deny = state.effect_popup.indexOfSelectedItem() == 1;
-        state.read_check.setState(NSControlStateValueOn);
-        state.write_check.setState(if deny {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
-        state.delete_check.setState(if deny {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
+    let Some((deny, read_check, write_check, delete_check)) = with_consent(|state| {
+        (
+            state.effect_popup.indexOfSelectedItem() == 1,
+            state.read_check.clone(),
+            state.write_check.clone(),
+            state.delete_check.clone(),
+        )
+    }) else {
+        return;
+    };
+    read_check.setState(NSControlStateValueOn);
+    write_check.setState(if deny {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    delete_check.setState(if deny {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
     });
 }
 
 fn add_rule() {
+    let Some((effect_popup, scope_combo, read_check, write_check, delete_check)) =
+        with_consent(|state| {
+            (
+                state.effect_popup.clone(),
+                state.scope_combo.clone(),
+                state.read_check.clone(),
+                state.write_check.clone(),
+                state.delete_check.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    let effect = if effect_popup.indexOfSelectedItem() == 1 {
+        Effect::Deny
+    } else {
+        Effect::Allow
+    };
+    let scope_text = scope_combo.stringValue().to_string();
+    let scope = scope_for_text(&scope_text);
+    let mut can_read = read_check.state() == NSControlStateValueOn;
+    let mut can_write = write_check.state() == NSControlStateValueOn;
+    let mut can_delete = delete_check.state() == NSControlStateValueOn;
+    if effect == Effect::Deny {
+        can_read = true;
+        can_write = true;
+        can_delete = true;
+    } else if !can_read && !can_write && !can_delete {
+        can_read = true;
+    }
     with_consent_mut(|state| {
-        let effect = if state.effect_popup.indexOfSelectedItem() == 1 {
-            Effect::Deny
-        } else {
-            Effect::Allow
-        };
-        let scope_text = state.scope_combo.stringValue().to_string();
-        let scope = scope_for_text(&scope_text);
-        let mut can_read = state.read_check.state() == NSControlStateValueOn;
-        let mut can_write = state.write_check.state() == NSControlStateValueOn;
-        let mut can_delete = state.delete_check.state() == NSControlStateValueOn;
-        if effect == Effect::Deny {
-            can_read = true;
-            can_write = true;
-            can_delete = true;
-        } else if !can_read && !can_write && !can_delete {
-            can_read = true;
-        }
         state.pending_rules.push(AclRule::with_effect(
             effect, scope, can_read, can_write, can_delete,
         ));
-        state.rules_table.reloadData();
     });
+    reload_rules_ui();
 }
 
 fn remove_rule() {
-    with_consent_mut(|state| {
-        let row = state.rules_table.selectedRow();
-        if row >= 0 && (row as usize) < state.pending_rules.len() {
-            state.pending_rules.remove(row as usize);
-            state.rules_table.reloadData();
-        }
-    });
+    let Some(table) = with_consent(|state| state.rules_table.clone()) else {
+        return;
+    };
+    let row = table.selectedRow();
+    if row >= 0 {
+        with_consent_mut(|state| {
+            if (row as usize) < state.pending_rules.len() {
+                state.pending_rules.remove(row as usize);
+            }
+        });
+        reload_rules_ui();
+    }
 }
 
 fn approve() {
-    let payload = with_consent_mut(|state| {
-        let existing = state.mode_popup.indexOfSelectedItem() == 1;
-        if existing {
-            let bot = state.selected_existing_bot()?;
-            Some((
+    let Some((mode_popup, bot_popup, name_field, status, consent_id, client_name, pending)) =
+        with_consent(|state| {
+            (
+                state.mode_popup.clone(),
+                state.bot_popup.clone(),
+                state.name_field.clone(),
+                state.status.clone(),
                 state.data.consent_id.clone(),
-                UiBotChoice::Existing(bot.bot.id),
-                // Echo exactly what is shown; untouched existing rules are preserved.
+                state.data.client_name.clone(),
                 state.pending_rules.clone(),
-            ))
-        } else {
-            let name = state.name_field.stringValue().to_string();
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                state
-                    .status
-                    .setStringValue(&NSString::from_str("请输入新 Bot 名称"));
-                return None;
-            }
-            if state.pending_rules.is_empty() {
-                state
-                    .status
-                    .setStringValue(&NSString::from_str("请先添加至少一条授权规则"));
-                return None;
-            }
-            Some((
-                state.data.consent_id.clone(),
-                UiBotChoice::New {
-                    name,
-                    description: format!("OAuth 客户端 {}", state.data.client_name),
-                },
-                state.pending_rules.clone(),
-            ))
-        }
-    })
-    .flatten();
-    if let Some((consent_id, choice, rules)) = payload {
-        resolve_consent(consent_id, true, choice, rules);
+            )
+        })
+    else {
+        return;
+    };
+    if mode_popup.indexOfSelectedItem() == 1 {
+        let index = bot_popup.indexOfSelectedItem().max(0) as usize;
+        let bot_id = with_consent(|state| state.data.bots.get(index).map(|bot| bot.bot.id));
+        let Some(bot_id) = bot_id.flatten() else {
+            status.setStringValue(&NSString::from_str("没有可用的现有 Bot"));
+            return;
+        };
+        // Echo exactly what is shown; untouched existing rules are preserved.
+        resolve_consent(consent_id, true, UiBotChoice::Existing(bot_id), pending);
         CONSENT.with(|cell| *cell.borrow_mut() = None);
+        return;
     }
+    let name = name_field.stringValue().to_string();
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        status.setStringValue(&NSString::from_str("请输入新 Bot 名称"));
+        return;
+    }
+    if pending.is_empty() {
+        status.setStringValue(&NSString::from_str("请先添加至少一条授权规则"));
+        return;
+    }
+    resolve_consent(
+        consent_id,
+        true,
+        UiBotChoice::New {
+            name,
+            description: format!("OAuth 客户端 {client_name}"),
+        },
+        pending,
+    );
+    CONSENT.with(|cell| *cell.borrow_mut() = None);
 }
 
 fn reject() {

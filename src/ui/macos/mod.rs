@@ -83,13 +83,12 @@ pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
 /// Drain every queued event on the main thread. Safe to call before the state exists (early
 /// background posts are left queued for the next wake-up).
 pub fn drain_pending() {
-    let has_state = STATE.with(|cell| cell.borrow().is_some());
-    if !has_state {
+    if STATE.with(|cell| cell.borrow().is_none()) {
         return;
     }
     let events = with_state_mut(|s| s.bg.queue.drain());
     for event in events {
-        with_state_mut(|s| s.handle_event(event));
+        apply_event(event);
     }
 }
 
@@ -119,6 +118,396 @@ fn with_state_mut<R>(f: impl FnOnce(&mut UiState) -> R) -> R {
             .expect("UI state accessed before the AppKit application started");
         f(state)
     })
+}
+
+fn with_state_opt<R>(f: impl FnOnce(&UiState) -> R) -> Option<R> {
+    STATE.with(|cell| cell.borrow().as_ref().map(f))
+}
+
+fn with_state_mut_opt<R>(f: impl FnOnce(&mut UiState) -> R) -> Option<R> {
+    STATE.with(|cell| cell.borrow_mut().as_mut().map(f))
+}
+
+// ---------------------------------------------------------------------------
+// Borrow-safe UI application
+//
+// Every helper below copies the `Retained` handles (and any plain data) it needs inside a short
+// `with_state` / `with_state_mut` closure, releases the `RefCell` borrow, and only then talks to
+// AppKit. This matters because AppKit calls such as `reloadData`, `selectRowIndexes`, `runModal`
+// and `expandItem` synchronously re-enter our data sources, delegates, or nested event loops; a
+// live `RefCell::borrow_mut` at that moment would panic on the next `with_state`.
+// ---------------------------------------------------------------------------
+
+fn title_text(s: &UiState) -> String {
+    let dir = s
+        .root
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Yania".to_string());
+    let page = s
+        .current
+        .as_ref()
+        .map(|p| p.path.clone())
+        .unwrap_or_default();
+    let dirty = if s.current.as_ref().is_some_and(|p| p.dirty) {
+        " — 未保存"
+    } else {
+        ""
+    };
+    if page.is_empty() {
+        format!("Yania — {dir}{dirty}")
+    } else {
+        format!("Yania — {dir} — {page}{dirty}")
+    }
+}
+
+fn update_title_ui() {
+    let Some((window, title)) = with_state_opt(|s| (s.window.clone(), title_text(s))) else {
+        return;
+    };
+    window.setTitle(&NSString::from_str(&title));
+}
+
+fn set_status_ui(message: &str, is_error: bool) {
+    let Some(label) = with_state_opt(|s| s.status_label.clone()) else {
+        return;
+    };
+    label.setStringValue(&NSString::from_str(message));
+    let color = if is_error {
+        NSColor::systemRedColor()
+    } else {
+        NSColor::secondaryLabelColor()
+    };
+    label.setTextColor(Some(&color));
+}
+
+fn update_mcp_controls_ui() {
+    let Some((button, mcp, terminating)) =
+        with_state_opt(|s| (s.mcp_button.clone(), s.mcp, s.terminating))
+    else {
+        return;
+    };
+    let title = if mcp.running {
+        match mcp.bind {
+            Some(bind) => format!("MCP {}:{}", bind.ip(), bind.port()),
+            None => "MCP 运行中".to_string(),
+        }
+    } else {
+        "MCP 已停止".to_string()
+    };
+    button.setTitle(&NSString::from_str(&title));
+    if !terminating {
+        let counts = format!(
+            "MCP {} · 已索引 {} 文件 / {} 分块",
+            if mcp.running {
+                "运行中"
+            } else {
+                "已停止"
+            },
+            mcp.indexed_files,
+            mcp.indexed_chunks
+        );
+        set_status_ui(&counts, false);
+    }
+}
+
+fn select_current_ui() {
+    let Some((outline, item_id)) = with_state_opt(|s| {
+        let page = s.current.as_ref()?;
+        Some((s.outline.clone(), s.outline_item_id(page.id)))
+    })
+    .flatten() else {
+        return;
+    };
+    let item: Retained<AnyObject> = unsafe { Retained::cast_unchecked(NSNumber::new_i64(item_id)) };
+    let row = unsafe { outline.rowForItem(Some(&item)) };
+    with_state_mut_opt(|s| s.suppress_selection = true);
+    if row >= 0 {
+        let indexes = objc2_foundation::NSIndexSet::indexSetWithIndex(row as usize);
+        outline.selectRowIndexes_byExtendingSelection(&indexes, false);
+        outline.scrollRowToVisible(row);
+    } else {
+        unsafe { outline.deselectAll(None) };
+    }
+    with_state_mut_opt(|s| s.suppress_selection = false);
+}
+
+fn refresh_preview_ui() {
+    let Some(editor) = with_state_opt(|s| s.editor.clone()) else {
+        return;
+    };
+    let text = editor.string().to_string();
+    let Some(preview) = with_state_opt(|s| s.preview.clone()) else {
+        return;
+    };
+    editor::update_preview(&preview, &text);
+}
+
+fn apply_mode_ui() {
+    let Some((mode, editor_scroll, preview_scroll, mode_control, content_split)) =
+        with_state_opt(|s| {
+            (
+                s.mode,
+                s.editor_scroll.clone(),
+                s.preview_scroll.clone(),
+                s.mode_control.clone(),
+                s.content_split.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    let (edit_visible, preview_visible) = match mode {
+        ViewMode::Edit => (true, false),
+        ViewMode::Split => (true, true),
+        ViewMode::Preview => (false, true),
+    };
+    editor_scroll.setHidden(!edit_visible);
+    preview_scroll.setHidden(!preview_visible);
+    mode_control.setSelectedSegment(match mode {
+        ViewMode::Edit => 0,
+        ViewMode::Split => 1,
+        ViewMode::Preview => 2,
+    });
+    content_split.adjustSubviews();
+    if preview_visible {
+        refresh_preview_ui();
+    }
+}
+
+fn show_search_results_ui(show: bool) {
+    let Some((outline_scroll, search_scroll)) =
+        with_state_opt(|s| (s.outline_scroll.clone(), s.search_scroll.clone()))
+    else {
+        return;
+    };
+    outline_scroll.setHidden(show);
+    search_scroll.setHidden(!show);
+}
+
+fn save_current_ui() {
+    let Some((editor, id)) =
+        with_state_opt(|s| s.current.as_ref().map(|page| (s.editor.clone(), page.id))).flatten()
+    else {
+        return;
+    };
+    let content = editor.string().to_string();
+    with_state_mut_opt(|s| s.last_saved = Some((id, content.clone())));
+    send_ui(UiCommand::SavePage { id, content });
+    set_status_ui("正在保存…", false);
+}
+
+fn mark_dirty_ui() {
+    let Some((changed, mode, enabled)) = with_state_mut_opt(|s| {
+        if s.suppress_editor_change {
+            return None;
+        }
+        let changed = if let Some(page) = s.current.as_mut() {
+            if !page.dirty {
+                page.dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        Some((changed, s.mode, s.current.is_some()))
+    })
+    .flatten() else {
+        return;
+    };
+    if changed {
+        update_title_ui();
+    }
+    if let Some(save_button) = with_state_opt(|s| s.save_button.clone()) {
+        save_button.setEnabled(enabled);
+    }
+    if mode != ViewMode::Edit {
+        refresh_preview_ui();
+    }
+}
+
+fn ask_unsaved_ui(window: &NSWindow) -> NSModalResponse {
+    let mtm = MainThreadMarker::from(window);
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("当前页面尚未保存"));
+    alert.setInformativeText(&NSString::from_str("是否保存修改后再打开其他页面？"));
+    alert.addButtonWithTitle(&NSString::from_str("保存并打开"));
+    alert.addButtonWithTitle(&NSString::from_str("不保存"));
+    alert.addButtonWithTitle(&NSString::from_str("取消"));
+    alert.runModal()
+}
+
+pub(crate) fn open_page_or_confirm(id: i64, line: Option<u32>) {
+    let dirty = with_state_opt(|s| s.current.as_ref().is_some_and(|c| c.dirty)).unwrap_or(false);
+    if dirty {
+        let Some(window) = with_state_opt(|s| s.window.clone()) else {
+            return;
+        };
+        let response = ask_unsaved_ui(&window);
+        if response == NSAlertFirstButtonReturn {
+            save_current_ui();
+            send_ui(UiCommand::OpenPageAt { id, line });
+        } else if response == objc2_app_kit::NSAlertSecondButtonReturn {
+            send_ui(UiCommand::OpenPageAt { id, line });
+        } else {
+            select_current_ui();
+        }
+    } else {
+        send_ui(UiCommand::OpenPageAt { id, line });
+    }
+}
+
+fn initiate_shutdown_ui() {
+    let already = with_state_opt(|s| s.terminating).unwrap_or(true);
+    if already {
+        return;
+    }
+    with_state_mut_opt(|s| s.terminating = true);
+    send_ui(UiCommand::Shutdown);
+    set_status_ui("正在保存并退出…", false);
+}
+
+fn apply_event(event: UiEvent) {
+    match event {
+        UiEvent::WorkspaceReady { root, .. } => {
+            with_state_mut_opt(|s| s.root = Some(root));
+            update_title_ui();
+            set_status_ui("知识库已打开", false);
+        }
+        UiEvent::TreeUpdated(tree) => {
+            with_state_mut_opt(|s| s.ingest_tree(tree));
+            let views = with_state_opt(|s| (s.outline.clone(), s.search_table.clone()));
+            if let Some((outline, search_table)) = views {
+                sidebar::reload(&outline, &search_table);
+            }
+            select_current_ui();
+            update_title_ui();
+        }
+        UiEvent::PageLoaded { record, line } => {
+            let content = record.content.clone();
+            with_state_mut_opt(|s| {
+                s.current = Some(CurrentPage {
+                    id: record.id,
+                    path: record.path.clone(),
+                    dirty: false,
+                });
+                s.last_saved = Some((record.id, content.clone()));
+            });
+            let Some(editor) = with_state_opt(|s| s.editor.clone()) else {
+                return;
+            };
+            with_state_mut_opt(|s| s.suppress_editor_change = true);
+            editor.setString(&NSString::from_str(&content));
+            with_state_mut_opt(|s| s.suppress_editor_change = false);
+            if let Some(save_button) = with_state_opt(|s| s.save_button.clone()) {
+                save_button.setEnabled(true);
+            }
+            update_title_ui();
+            select_current_ui();
+            let mode = with_state_opt(|s| s.mode).unwrap_or(ViewMode::Split);
+            if mode != ViewMode::Edit {
+                refresh_preview_ui();
+            }
+            if let Some(line) = line {
+                with_state_mut_opt(|s| s.mode = ViewMode::Split);
+                apply_mode_ui();
+                jump_to_line_ui(line);
+            }
+            set_status_ui(&format!("已打开 {}", record.path), false);
+        }
+        UiEvent::PageSaved { id } => {
+            let Some((editor, current_id, last_saved)) = with_state_opt(|s| {
+                Some((
+                    s.editor.clone(),
+                    s.current.as_ref().map(|p| p.id)?,
+                    s.last_saved.clone(),
+                ))
+            })
+            .flatten() else {
+                return;
+            };
+            if current_id == id {
+                let content = editor.string().to_string();
+                let unchanged = last_saved
+                    .as_ref()
+                    .is_some_and(|(saved_id, saved)| *saved_id == id && content == *saved);
+                if unchanged {
+                    with_state_mut_opt(|s| {
+                        if let Some(page) = s.current.as_mut() {
+                            page.dirty = false;
+                        }
+                    });
+                    update_title_ui();
+                }
+                set_status_ui("已保存", false);
+            }
+        }
+        UiEvent::SearchResults { query, hits } => {
+            let matches = with_state_opt(|s| s.search_query == query).unwrap_or(false);
+            if !matches {
+                return;
+            }
+            with_state_mut_opt(|s| s.hits = hits);
+            if let Some(table) = with_state_opt(|s| s.search_table.clone()) {
+                table.reloadData();
+            }
+            let visible =
+                with_state_opt(|s| !s.hits.is_empty() || !s.search_query.trim().is_empty())
+                    .unwrap_or(false);
+            show_search_results_ui(visible);
+        }
+        UiEvent::McpStatusChanged(status) => {
+            with_state_mut_opt(|s| s.mcp = status);
+            update_mcp_controls_ui();
+            bot_window::handle_event(&UiEvent::McpStatusChanged(status));
+        }
+        UiEvent::IndexStatusChanged(status) => {
+            with_state_mut_opt(|s| {
+                s.mcp.indexed_files = status.indexed_files;
+                s.mcp.indexed_chunks = status.indexed_chunks;
+                s.index_status = Some(status);
+            });
+            update_mcp_controls_ui();
+        }
+        UiEvent::BotsLoaded(_) | UiEvent::BotDetailLoaded(_) | UiEvent::SecretKeyCreated { .. } => {
+            bot_window::handle_event(&event);
+        }
+        UiEvent::OAuthConsentRequested(data) => {
+            consent::show(data);
+        }
+        UiEvent::Toast { message, is_error } => {
+            set_status_ui(&message, is_error);
+        }
+        UiEvent::ShutdownComplete => {
+            if let Some(app) = with_state_opt(|s| s.app.clone()) {
+                app.terminate(None);
+            }
+        }
+    }
+}
+
+fn jump_to_line_ui(line: u32) {
+    let Some(editor) = with_state_opt(|s| s.editor.clone()) else {
+        return;
+    };
+    let text = editor.string().to_string();
+    let mut utf16_offset = 0usize;
+    for (index, segment) in text.split('\n').enumerate() {
+        if index + 1 >= line as usize {
+            break;
+        }
+        utf16_offset += segment.encode_utf16().count() + 1;
+    }
+    let length = text.encode_utf16().count();
+    let location = utf16_offset.min(length);
+    editor.setSelectedRange(objc2_foundation::NSRange::new(location, 0));
+    editor.scrollRangeToVisible(objc2_foundation::NSRange::new(location, 0));
+    editor
+        .window()
+        .map(|window| window.makeFirstResponder(Some(&editor)));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,97 +959,12 @@ impl UiState {
         *self.home_to_group.get(&id).unwrap_or(&id)
     }
 
-    fn select_current(&mut self) {
-        let Some(page) = self.current.as_ref() else {
-            return;
-        };
-        let id = self.outline_item_id(page.id);
-        let item = unsafe { Retained::cast_unchecked::<AnyObject>(NSNumber::new_i64(id)) };
-        let row = unsafe { self.outline.rowForItem(Some(&item)) };
-        self.suppress_selection = true;
-        if row >= 0 {
-            let indexes = objc2_foundation::NSIndexSet::indexSetWithIndex(row as usize);
-            self.outline
-                .selectRowIndexes_byExtendingSelection(&indexes, false);
-            self.outline.scrollRowToVisible(row);
-        } else {
-            unsafe { self.outline.deselectAll(None) };
-        }
-        self.suppress_selection = false;
-    }
-
     // ------------------------------------------------------------------
     // Commands
     // ------------------------------------------------------------------
 
-    fn send(&self, command: UiCommand) {
-        if let Err(err) = self.bg.commands.try_send(command) {
-            self.set_status(&format!("后台繁忙，请稍后重试: {err}"), true);
-        }
-    }
-
-    fn open_page_or_confirm(&mut self, id: i64, line: Option<u32>) {
-        if self.current.as_ref().is_some_and(|c| c.dirty) {
-            let response = self.ask_unsaved();
-            if response == NSAlertFirstButtonReturn {
-                self.save_current();
-                self.send(UiCommand::OpenPageAt { id, line });
-            } else if response == objc2_app_kit::NSAlertSecondButtonReturn {
-                self.send(UiCommand::OpenPageAt { id, line });
-            } else {
-                self.select_current();
-                return;
-            }
-        } else {
-            self.send(UiCommand::OpenPageAt { id, line });
-        }
-    }
-
-    fn ask_unsaved(&self) -> NSModalResponse {
-        let mtm = MainThreadMarker::from(&*self.window);
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str("当前页面尚未保存"));
-        alert.setInformativeText(&NSString::from_str("是否保存修改后再打开其他页面？"));
-        alert.addButtonWithTitle(&NSString::from_str("保存并打开"));
-        alert.addButtonWithTitle(&NSString::from_str("不保存"));
-        alert.addButtonWithTitle(&NSString::from_str("取消"));
-        alert.runModal()
-    }
-
-    fn save_current(&mut self) {
-        let Some(page) = self.current.as_ref() else {
-            return;
-        };
-        let content = self.editor.string().to_string();
-        self.last_saved = Some((page.id, content.clone()));
-        self.send(UiCommand::SavePage {
-            id: page.id,
-            content,
-        });
-        self.set_status("正在保存…", false);
-    }
-
-    fn mark_dirty(&mut self) {
-        if self.suppress_editor_change {
-            return;
-        }
-        if let Some(page) = self.current.as_mut() {
-            if !page.dirty {
-                page.dirty = true;
-                self.update_title();
-            }
-        }
-        if self.mode != ViewMode::Edit {
-            self.refresh_preview();
-        }
-        self.save_button.setEnabled(self.current.is_some());
-    }
-
-    fn refresh_preview(&self) {
-        let text = self.editor.string().to_string();
-        editor::update_preview(&self.preview, &text);
-    }
-
+    /// Initial layout pass used while `UiState` is still local (before it is installed in STATE).
+    /// Runtime mode changes go through the borrow-safe [`apply_mode_ui`].
     fn apply_mode(&mut self) {
         let (edit_visible, preview_visible) = match self.mode {
             ViewMode::Edit => (true, false),
@@ -676,442 +980,292 @@ impl UiState {
         });
         self.content_split.adjustSubviews();
         if preview_visible {
-            self.refresh_preview();
+            let text = self.editor.string().to_string();
+            editor::update_preview(&self.preview, &text);
         }
     }
+}
 
-    fn update_title(&self) {
-        let dir = self
-            .root
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Yania".to_string());
-        let page = self
-            .current
-            .as_ref()
-            .map(|p| p.path.clone())
-            .unwrap_or_default();
-        let dirty = if self.current.as_ref().is_some_and(|p| p.dirty) {
-            " — 未保存"
-        } else {
-            ""
-        };
-        let title = if page.is_empty() {
-            format!("Yania — {dir}{dirty}")
-        } else {
-            format!("Yania — {dir} — {page}{dirty}")
-        };
-        let _ = page;
-        self.window.setTitle(&NSString::from_str(&title));
+pub(super) fn send_ui(command: UiCommand) {
+    let result = with_state_opt(|s| s.bg.commands.try_send(command));
+    if let Some(Err(err)) = result {
+        set_status_ui(&format!("后台繁忙，请稍后重试: {err}"), true);
     }
+}
 
-    fn set_status(&self, message: &str, is_error: bool) {
-        self.status_label
-            .setStringValue(&NSString::from_str(message));
-        let color = if is_error {
-            NSColor::systemRedColor()
-        } else {
-            NSColor::secondaryLabelColor()
-        };
-        self.status_label.setTextColor(Some(&color));
+fn selected_node_ui() -> Option<i64> {
+    let Some(outline) = with_state_opt(|s| s.outline.clone()) else {
+        return None;
+    };
+    let row = outline.selectedRow();
+    if row < 0 {
+        return None;
     }
+    outline
+        .itemAtRow(row)
+        .and_then(|obj| obj.downcast_ref::<NSNumber>().map(|number| number.as_i64()))
+}
 
-    fn update_mcp_controls(&mut self) {
-        let title = if self.mcp.running {
-            match self.mcp.bind {
-                Some(bind) => format!("MCP {}:{}", bind.ip(), bind.port()),
-                None => "MCP 运行中".to_string(),
-            }
-        } else {
-            "MCP 已停止".to_string()
-        };
-        self.mcp_button.setTitle(&NSString::from_str(&title));
-        let counts = format!(
-            "MCP {} · 已索引 {} 文件 / {} 分块",
-            if self.mcp.running {
-                "运行中"
-            } else {
-                "已停止"
-            },
-            self.mcp.indexed_files,
-            self.mcp.indexed_chunks
-        );
-        if !self.terminating {
-            self.set_status(&counts, false);
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Event application
-    // ------------------------------------------------------------------
-
-    fn handle_event(&mut self, event: UiEvent) {
-        match event {
-            UiEvent::WorkspaceReady { root, .. } => {
-                self.root = Some(root);
-                self.update_title();
-                self.set_status("知识库已打开", false);
-            }
-            UiEvent::TreeUpdated(tree) => {
-                self.ingest_tree(tree);
-                sidebar::reload(&self.outline, &self.search_table);
-                self.select_current();
-                self.update_title();
-            }
-            UiEvent::PageLoaded { record, line } => {
-                let content = record.content.clone();
-                self.current = Some(CurrentPage {
-                    id: record.id,
-                    path: record.path.clone(),
-                    dirty: false,
-                });
-                self.last_saved = Some((record.id, content.clone()));
-                self.suppress_editor_change = true;
-                self.editor.setString(&NSString::from_str(&content));
-                self.suppress_editor_change = false;
-                self.save_button.setEnabled(true);
-                self.update_title();
-                self.select_current();
-                if self.mode != ViewMode::Edit {
-                    self.refresh_preview();
-                }
-                if let Some(line) = line {
-                    self.mode = ViewMode::Split;
-                    self.apply_mode();
-                    self.jump_to_line(line);
-                }
-                self.set_status(&format!("已打开 {}", record.path), false);
-            }
-            UiEvent::PageSaved { id } => {
-                let matches = self.current.as_ref().is_some_and(|p| p.id == id);
-                if matches {
-                    let unchanged = self.last_saved.as_ref().is_some_and(|(saved_id, content)| {
-                        *saved_id == id && self.editor.string().to_string() == *content
-                    });
-                    if unchanged {
-                        if let Some(page) = self.current.as_mut() {
-                            page.dirty = false;
-                        }
-                        self.update_title();
-                    }
-                    self.set_status("已保存", false);
-                }
-            }
-            UiEvent::SearchResults { query, hits } => {
-                if query != self.search_query {
-                    return;
-                }
-                self.hits = hits;
-                self.search_table.reloadData();
-                self.show_search_results(!self.hits.is_empty() || !query.trim().is_empty());
-            }
-            UiEvent::McpStatusChanged(status) => {
-                self.mcp = status;
-                self.update_mcp_controls();
-                bot_window::handle_event(&UiEvent::McpStatusChanged(status));
-            }
-            UiEvent::IndexStatusChanged(status) => {
-                self.mcp.indexed_files = status.indexed_files;
-                self.mcp.indexed_chunks = status.indexed_chunks;
-                self.index_status = Some(status);
-                self.update_mcp_controls();
-            }
-            UiEvent::BotsLoaded(_)
-            | UiEvent::BotDetailLoaded(_)
-            | UiEvent::SecretKeyCreated { .. } => {
-                bot_window::handle_event(&event);
-            }
-            UiEvent::OAuthConsentRequested(data) => {
-                consent::show(data);
-            }
-            UiEvent::Toast { message, is_error } => {
-                self.set_status(&message, is_error);
-            }
-            UiEvent::ShutdownComplete => {
-                self.app.terminate(None);
+fn choose_root_ui() {
+    let Some(window) = with_state_opt(|s| s.window.clone()) else {
+        return;
+    };
+    let mtm = MainThreadMarker::from(&*window);
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseDirectories(true);
+    panel.setCanChooseFiles(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setMessage(Some(&NSString::from_str("选择知识库目录")));
+    if panel.runModal() == NSModalResponseOK {
+        if let Some(url) = panel.URLs().iter().next() {
+            if let Some(path) = url.path() {
+                send_ui(UiCommand::OpenWorkspace(PathBuf::from(path.to_string())));
             }
         }
     }
+}
 
-    fn jump_to_line(&self, line: u32) {
-        let text = self.editor.string().to_string();
-        let mut utf16_offset = 0usize;
-        for (index, segment) in text.split('\n').enumerate() {
-            if index + 1 >= line as usize {
-                break;
-            }
-            utf16_offset += segment.encode_utf16().count() + 1;
-        }
-        let length = text.encode_utf16().count();
-        let location = utf16_offset.min(length);
-        self.editor
-            .setSelectedRange(objc2_foundation::NSRange::new(location, 0));
-        self.editor
-            .scrollRangeToVisible(objc2_foundation::NSRange::new(location, 0));
-        self.editor
-            .window()
-            .map(|w| w.makeFirstResponder(Some(&self.editor)));
+fn prompt_new_root_page_ui() {
+    let Some(window) = with_state_opt(|s| s.window.clone()) else {
+        return;
+    };
+    let mtm = MainThreadMarker::from(&*window);
+    let Some(rel) = prompt_text(
+        mtm,
+        "新建根页面",
+        "相对路径（如 notes/today.md）",
+        "untitled.md",
+    ) else {
+        return;
+    };
+    let rel = normalize_md_path(&rel);
+    if rel.is_empty() {
+        return;
     }
+    send_ui(UiCommand::CreatePage { rel_path: rel });
+}
 
-    fn show_search_results(&mut self, show: bool) {
-        self.outline_scroll.setHidden(show);
-        self.search_scroll.setHidden(!show);
+fn prompt_new_child_page_ui() {
+    let selected = selected_node_ui();
+    let (dir, suggestion) = with_state_opt(|s| match selected.and_then(|id| s.nodes.get(&id)) {
+        Some(node) if node.kind == "group" => (
+            node.path.clone().unwrap_or_default(),
+            "child.md".to_string(),
+        ),
+        Some(node) => {
+            let parent = node
+                .path
+                .as_deref()
+                .and_then(|p| p.rsplit_once('/'))
+                .map(|(dir, _)| dir.to_string())
+                .unwrap_or_default();
+            (parent, "child.md".to_string())
+        }
+        None => (String::new(), "untitled.md".to_string()),
+    })
+    .unwrap_or_else(|| (String::new(), "untitled.md".to_string()));
+    let Some(window) = with_state_opt(|s| s.window.clone()) else {
+        return;
+    };
+    let mtm = MainThreadMarker::from(&*window);
+    let Some(name) = prompt_text(mtm, "添加子页面", "文件名", &suggestion) else {
+        return;
+    };
+    let name = normalize_md_path(&name);
+    if name.is_empty() {
+        return;
     }
+    send_ui(UiCommand::CreatePage {
+        rel_path: join_rel(&dir, &name),
+    });
+}
 
-    fn initiate_shutdown(&mut self) {
-        if self.terminating {
-            return;
-        }
-        self.terminating = true;
-        self.set_status("正在保存并退出…", false);
-        self.send(UiCommand::Shutdown);
+fn prompt_same_name_home_ui() {
+    let Some(id) = selected_node_ui() else {
+        set_status_ui("请先选择一个目录", true);
+        return;
+    };
+    let node = with_state_opt(|s| s.nodes.get(&id).cloned()).flatten();
+    let Some(node) = node else {
+        return;
+    };
+    if node.kind != "group" {
+        set_status_ui("同名首页只能为目录创建", true);
+        return;
     }
-
-    // ------------------------------------------------------------------
-    // Actions
-    // ------------------------------------------------------------------
-
-    fn action(&mut self, tag: isize, sender: Option<&AnyObject>) {
-        match tag {
-            1 => self.choose_root(),
-            2 => settings::show(),
-            4 => self.prompt_new_root_page(),
-            5 => self.save_current(),
-            7 => bot_window::show(),
-            8 => self.search_changed(),
-            9 => self.mode_changed(),
-            10 => self.trigger_reindex(),
-            30 => self.prompt_new_root_page(),
-            31 => self.prompt_new_child_page(),
-            32 => self.prompt_same_name_home(),
-            33 => self.delete_selected(),
-            34 => self.move_selected(-1),
-            35 => self.move_selected(1),
-            40 => self.open_search_hit(sender),
-            50 => self.initiate_shutdown(),
-            _ => {}
-        }
-    }
-
-    fn choose_root(&mut self) {
-        let mtm = MainThreadMarker::from(&*self.window);
-        let panel = NSOpenPanel::openPanel(mtm);
-        panel.setCanChooseDirectories(true);
-        panel.setCanChooseFiles(false);
-        panel.setAllowsMultipleSelection(false);
-        panel.setMessage(Some(&NSString::from_str("选择知识库目录")));
-        if panel.runModal() == NSModalResponseOK {
-            if let Some(url) = panel.URLs().iter().next() {
-                if let Some(path) = url.path() {
-                    self.send(UiCommand::OpenWorkspace(PathBuf::from(path.to_string())));
-                }
-            }
-        }
-    }
-
-    fn prompt_new_root_page(&mut self) {
-        let mtm = MainThreadMarker::from(&*self.window);
-        let Some(rel) = prompt_text(
-            mtm,
-            "新建根页面",
-            "相对路径（如 notes/today.md）",
-            "untitled.md",
-        ) else {
-            return;
-        };
-        let rel = normalize_md_path(&rel);
-        if rel.is_empty() {
-            return;
-        }
-        self.send(UiCommand::CreatePage { rel_path: rel });
-    }
-
-    fn prompt_new_child_page(&mut self) {
-        let selected = self.selected_node();
-        let (dir, suggestion) = match selected.and_then(|id| self.nodes.get(&id)) {
-            Some(node) if node.kind == "group" => (
-                node.path.clone().unwrap_or_default(),
-                "child.md".to_string(),
-            ),
-            Some(node) => {
-                let parent = node
-                    .path
-                    .as_deref()
-                    .and_then(|p| p.rsplit_once('/'))
-                    .map(|(dir, _)| dir.to_string())
-                    .unwrap_or_default();
-                (parent, "child.md".to_string())
-            }
-            None => (String::new(), "untitled.md".to_string()),
-        };
-        let mtm = MainThreadMarker::from(&*self.window);
-        let Some(name) = prompt_text(mtm, "添加子页面", "文件名", &suggestion) else {
-            return;
-        };
-        let name = normalize_md_path(&name);
-        if name.is_empty() {
-            return;
-        }
-        let rel = join_rel(&dir, &name);
-        self.send(UiCommand::CreatePage { rel_path: rel });
-    }
-
-    fn prompt_same_name_home(&mut self) {
-        let Some(id) = self.selected_node() else {
-            self.set_status("请先选择一个目录", true);
-            return;
-        };
-        let Some(node) = self.nodes.get(&id) else {
-            return;
-        };
-        if node.kind != "group" {
-            self.set_status("同名首页只能为目录创建", true);
-            return;
-        }
-        if node.index_id.is_some() {
-            self.send(UiCommand::OpenPageAt {
-                id: node.index_id.unwrap(),
-                line: None,
-            });
-            return;
-        }
-        let Some(dir) = node.path.clone() else {
-            return;
-        };
-        let leaf = dir.rsplit('/').next().unwrap_or(&dir);
-        let rel = format!("{dir}/{leaf}.md");
-        self.send(UiCommand::CreatePage { rel_path: rel });
-    }
-
-    fn delete_selected(&mut self) {
-        let Some(id) = self.selected_node() else {
-            return;
-        };
-        let Some(node) = self.nodes.get(&id).cloned() else {
-            return;
-        };
-        let target_id = if node.kind == "group" {
-            match node.index_id {
-                Some(index) => index,
-                None => {
-                    self.set_status("目录没有同名首页，无法通过应用删除目录", true);
-                    return;
-                }
-            }
-        } else {
-            node.id
-        };
-        let mtm = MainThreadMarker::from(&*self.window);
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str("确认删除"));
-        alert.setInformativeText(&NSString::from_str(&format!(
-            "将从磁盘删除页面：{}",
-            node.path.as_deref().unwrap_or(&node.name)
-        )));
-        alert.addButtonWithTitle(&NSString::from_str("删除"));
-        alert.addButtonWithTitle(&NSString::from_str("取消"));
-        if alert.runModal() == NSAlertFirstButtonReturn {
-            self.send(UiCommand::DeletePage(target_id));
-        }
-    }
-
-    fn move_selected(&mut self, delta: i64) {
-        let Some(id) = self.selected_node() else {
-            return;
-        };
-        let Some(node) = self.nodes.get(&id) else {
-            return;
-        };
-        let parent = node.parent;
-        let siblings = self.children_ids(parent);
-        let Some(index) = siblings.iter().position(|s| *s == id) else {
-            return;
-        };
-        let target_index = index as i64 + delta;
-        if target_index < 0 || target_index >= siblings.len() as i64 {
-            return;
-        }
-        let target = siblings[target_index as usize];
-        let position = if delta < 0 { "before" } else { "after" };
-        self.send(UiCommand::MoveNode(crate::dao::MoveRequest {
-            from_id: id,
-            to_dir_id: parent,
-            target_id: Some(target),
-            position: Some(position.to_string()),
-        }));
-    }
-
-    fn selected_node(&self) -> Option<i64> {
-        let row = self.outline.selectedRow();
-        if row < 0 {
-            return None;
-        }
-        self.outline
-            .itemAtRow(row)
-            .and_then(|obj| obj.downcast_ref::<NSNumber>().map(|n| n.as_i64()))
-    }
-
-    fn search_changed(&mut self) {
-        self.search_query = self.search_field.stringValue().to_string();
-        if self.search_query.trim().is_empty() {
-            self.hits.clear();
-            self.search_table.reloadData();
-            self.show_search_results(false);
-            return;
-        }
-        self.show_search_results(true);
-        self.send(UiCommand::Search {
-            query: self.search_query.clone(),
-            mode: crate::config::SearchMode::Hybrid,
+    if let Some(index) = node.index_id {
+        send_ui(UiCommand::OpenPageAt {
+            id: index,
+            line: None,
         });
+        return;
     }
+    let Some(dir) = node.path else {
+        return;
+    };
+    let leaf = dir.rsplit('/').next().unwrap_or(&dir);
+    send_ui(UiCommand::CreatePage {
+        rel_path: format!("{dir}/{leaf}.md"),
+    });
+}
 
-    fn mode_changed(&mut self) {
-        self.mode = match self.mode_control.selectedSegment() {
-            0 => ViewMode::Edit,
-            2 => ViewMode::Preview,
-            _ => ViewMode::Split,
-        };
-        self.apply_mode();
-    }
-
-    fn open_search_hit(&mut self, sender: Option<&AnyObject>) {
-        let row = sender
-            .and_then(|s| s.downcast_ref::<objc2_app_kit::NSTableView>())
-            .map(|table| table.clickedRow())
-            .unwrap_or(-1);
-        let row = if row < 0 {
-            self.search_table.selectedRow()
-        } else {
-            row
-        };
-        if row < 0 {
-            return;
+fn delete_selected_ui() {
+    let Some(id) = selected_node_ui() else {
+        return;
+    };
+    let Some(node) = with_state_opt(|s| s.nodes.get(&id).cloned()).flatten() else {
+        return;
+    };
+    let target_id = if node.kind == "group" {
+        match node.index_id {
+            Some(index) => index,
+            None => {
+                set_status_ui("目录没有同名首页，无法通过应用删除目录", true);
+                return;
+            }
         }
-        let Some(hit) = self.hits.get(row as usize).cloned() else {
-            return;
-        };
-        if let Some(id) = self.id_for_page_path(&hit.rel_path) {
-            self.open_page_or_confirm(id, Some(hit.start_line.max(1) as u32));
-        } else {
-            self.set_status("命中页面不在当前目录树中，请刷新目录", true);
+    } else {
+        node.id
+    };
+    let Some(window) = with_state_opt(|s| s.window.clone()) else {
+        return;
+    };
+    let mtm = MainThreadMarker::from(&*window);
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("确认删除"));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "将从磁盘删除页面：{}",
+        node.path.as_deref().unwrap_or(&node.name)
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("删除"));
+    alert.addButtonWithTitle(&NSString::from_str("取消"));
+    if alert.runModal() == NSAlertFirstButtonReturn {
+        send_ui(UiCommand::DeletePage(target_id));
+    }
+}
+
+fn move_selected_ui(delta: i64) {
+    let Some(id) = selected_node_ui() else {
+        return;
+    };
+    let Some((parent, siblings)) = with_state_opt(|s| {
+        let node = s.nodes.get(&id)?;
+        Some((node.parent, s.children_ids(node.parent)))
+    })
+    .flatten() else {
+        return;
+    };
+    let Some(index) = siblings.iter().position(|sibling| *sibling == id) else {
+        return;
+    };
+    let target_index = index as i64 + delta;
+    if target_index < 0 || target_index >= siblings.len() as i64 {
+        return;
+    }
+    let target = siblings[target_index as usize];
+    let position = if delta < 0 { "before" } else { "after" };
+    send_ui(UiCommand::MoveNode(crate::dao::MoveRequest {
+        from_id: id,
+        to_dir_id: parent,
+        target_id: Some(target),
+        position: Some(position.to_string()),
+    }));
+}
+
+fn search_changed_ui() {
+    let Some(field) = with_state_opt(|s| s.search_field.clone()) else {
+        return;
+    };
+    let query = field.stringValue().to_string();
+    with_state_mut_opt(|s| s.search_query = query.clone());
+    if query.trim().is_empty() {
+        with_state_mut_opt(|s| s.hits.clear());
+        if let Some(table) = with_state_opt(|s| s.search_table.clone()) {
+            table.reloadData();
         }
+        show_search_results_ui(false);
+        return;
     }
+    show_search_results_ui(true);
+    send_ui(UiCommand::Search {
+        query,
+        mode: crate::config::SearchMode::Hybrid,
+    });
+}
 
-    fn trigger_reindex(&mut self) {
-        self.send(UiCommand::TriggerReindex);
-        self.set_status("正在重建索引…", false);
+fn mode_changed_ui() {
+    let Some(control) = with_state_opt(|s| s.mode_control.clone()) else {
+        return;
+    };
+    let mode = match control.selectedSegment() {
+        0 => ViewMode::Edit,
+        2 => ViewMode::Preview,
+        _ => ViewMode::Split,
+    };
+    with_state_mut_opt(|s| s.mode = mode);
+    apply_mode_ui();
+}
+
+fn open_search_hit_ui(sender: Option<&AnyObject>) {
+    let row = sender
+        .and_then(|object| object.downcast_ref::<objc2_app_kit::NSTableView>())
+        .map(|table| table.clickedRow())
+        .unwrap_or(-1);
+    let row = if row < 0 {
+        with_state_opt(|s| s.search_table.clone())
+            .map(|table| table.selectedRow())
+            .unwrap_or(-1)
+    } else {
+        row
+    };
+    if row < 0 {
+        return;
     }
-
-    fn update_mcp_port(&mut self, port: u16) {
-        self.preferred_port = port;
-        self.send(UiCommand::UpdateMcpPort(port));
+    let Some(hit) = with_state_opt(|s| s.hits.get(row as usize).cloned()).flatten() else {
+        return;
+    };
+    let id = with_state_opt(|s| s.id_for_page_path(&hit.rel_path)).flatten();
+    if let Some(id) = id {
+        open_page_or_confirm(id, Some(hit.start_line.max(1) as u32));
+    } else {
+        set_status_ui("命中页面不在当前目录树中，请刷新目录", true);
     }
+}
 
-    fn set_auto_start(&mut self, auto_start: bool) {
-        self.auto_start = auto_start;
-        self.send(UiCommand::SetMcpAutoStart(auto_start));
+fn trigger_reindex_ui() {
+    send_ui(UiCommand::TriggerReindex);
+    set_status_ui("正在重建索引…", false);
+}
+
+fn update_mcp_port_ui(port: u16) {
+    with_state_mut_opt(|s| s.preferred_port = port);
+    send_ui(UiCommand::UpdateMcpPort(port));
+}
+
+fn set_auto_start_ui(auto_start: bool) {
+    with_state_mut_opt(|s| s.auto_start = auto_start);
+    send_ui(UiCommand::SetMcpAutoStart(auto_start));
+}
+
+fn perform_action(tag: isize, sender: Option<&AnyObject>) {
+    match tag {
+        1 => choose_root_ui(),
+        2 => settings::show(),
+        4 => prompt_new_root_page_ui(),
+        5 => save_current_ui(),
+        7 => bot_window::show(),
+        8 => search_changed_ui(),
+        9 => mode_changed_ui(),
+        10 => trigger_reindex_ui(),
+        30 => prompt_new_root_page_ui(),
+        31 => prompt_new_child_page_ui(),
+        32 => prompt_same_name_home_ui(),
+        33 => delete_selected_ui(),
+        34 => move_selected_ui(-1),
+        35 => move_selected_ui(1),
+        40 => open_search_hit_ui(sender),
+        50 => initiate_shutdown_ui(),
+        _ => {}
     }
 }
 
@@ -1342,31 +1496,31 @@ fn join_rel(dir: &str, name: &str) -> String {
 
 /// Open a catalog node from a tree selection. Groups open their same-named home page.
 pub(crate) fn open_outline_node(id: i64) {
-    with_state_mut(|s| {
-        if s.suppress_selection {
-            return;
-        }
-        let Some(node) = s.nodes.get(&id).cloned() else {
+    let (suppressed, node) = with_state_opt(|s| (s.suppress_selection, s.nodes.get(&id).cloned()))
+        .unwrap_or((false, None));
+    if suppressed {
+        return;
+    }
+    let Some(node) = node else {
+        return;
+    };
+    if node.kind == "group" && node.index_id.is_none() {
+        let Some(outline) = with_state_opt(|s| s.outline.clone()) else {
             return;
         };
-        let target = if node.kind == "group" {
-            match node.index_id {
-                Some(index) => Some(index),
-                None => {
-                    let item =
-                        unsafe { Retained::cast_unchecked::<AnyObject>(NSNumber::new_i64(id)) };
-                    unsafe { s.outline.expandItem(Some(&item)) };
-                    s.set_status("该目录尚未创建同名首页", false);
-                    None
-                }
-            }
-        } else {
-            Some(node.id)
-        };
-        if let Some(target) = target {
-            s.open_page_or_confirm(target, None);
-        }
-    });
+        let item: Retained<AnyObject> = unsafe { Retained::cast_unchecked(NSNumber::new_i64(id)) };
+        unsafe { outline.expandItem(Some(&item)) };
+        set_status_ui("该目录尚未创建同名首页", false);
+        return;
+    }
+    let target = if node.kind == "group" {
+        node.index_id
+    } else {
+        Some(node.id)
+    };
+    if let Some(target) = target {
+        open_page_or_confirm(target, None);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1392,7 +1546,7 @@ define_class!(
                 .and_then(|obj| obj.downcast_ref::<NSControl>())
                 .map(|control| control.tag())
                 .unwrap_or(-1);
-            with_state_mut(|s| s.action(tag, sender));
+            perform_action(tag, sender);
         }
 
         #[unsafe(method(menuAction:))]
@@ -1401,7 +1555,7 @@ define_class!(
                 .and_then(|obj| obj.downcast_ref::<NSMenuItem>())
                 .map(|item| item.tag())
                 .unwrap_or(-1);
-            with_state_mut(|s| s.action(tag, sender));
+            perform_action(tag, sender);
         }
     }
 );
@@ -1430,14 +1584,10 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
-            let terminating = with_state_mut(|s| {
-                if s.terminating {
-                    true
-                } else {
-                    s.initiate_shutdown();
-                    false
-                }
-            });
+            let terminating = with_state_opt(|s| s.terminating).unwrap_or(true);
+            if !terminating {
+                initiate_shutdown_ui();
+            }
             if terminating {
                 NSApplicationTerminateReply::TerminateNow
             } else {
@@ -1466,7 +1616,7 @@ define_class!(
     unsafe impl NSWindowDelegate for WindowDelegate {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _sender: &NSWindow) -> bool {
-            with_state_mut(|s| s.initiate_shutdown());
+            initiate_shutdown_ui();
             false
         }
     }
@@ -1487,14 +1637,17 @@ define_class!(
     struct EditorDelegate;
 
     unsafe impl NSObjectProtocol for EditorDelegate {}
-    unsafe impl NSTextDelegate for EditorDelegate {}
-
-    unsafe impl NSTextViewDelegate for EditorDelegate {
+    unsafe impl NSTextDelegate for EditorDelegate {
+        // `textDidChange:` belongs to `NSTextDelegate`; objc2 validates protocol methods against
+        // the impl block they are declared in, so it must live here rather than in the
+        // `NSTextViewDelegate` block.
         #[unsafe(method(textDidChange:))]
         fn text_did_change(&self, _notification: &NSNotification) {
-            with_state_mut(|s| s.mark_dirty());
+            mark_dirty_ui();
         }
     }
+
+    unsafe impl NSTextViewDelegate for EditorDelegate {}
 );
 
 impl EditorDelegate {
@@ -1506,7 +1659,7 @@ impl EditorDelegate {
 
 // Re-exported for settings/bot/consent modules, which share the same command channel.
 pub(crate) fn send_command(command: UiCommand) {
-    with_state(|s| s.send(command));
+    send_ui(command);
 }
 
 /// Paths shown in the ACL scope combo box (empty string means the entire knowledge base).
@@ -1558,19 +1711,19 @@ pub(crate) fn current_mcp_running() -> bool {
 }
 
 pub(crate) fn set_auto_start(auto_start: bool) {
-    with_state_mut(|s| s.set_auto_start(auto_start));
+    set_auto_start_ui(auto_start);
 }
 
 pub(crate) fn set_mcp_port(port: u16) {
-    with_state_mut(|s| s.update_mcp_port(port));
+    update_mcp_port_ui(port);
 }
 
 pub(crate) fn reindex() {
-    with_state_mut(|s| s.trigger_reindex());
+    trigger_reindex_ui();
 }
 
 pub(crate) fn show_status(message: &str, is_error: bool) {
-    with_state(|s| s.set_status(message, is_error));
+    set_status_ui(message, is_error);
 }
 
 pub(crate) fn root_label() -> String {

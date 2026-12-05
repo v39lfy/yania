@@ -435,7 +435,7 @@ pub unsafe fn drag_finish(tree: HWND, client: POINT) {
         target_id,
         position: Some(position),
     });
-    with_state_mut(|s| s.send(command));
+    super::send_command(command);
 }
 
 unsafe fn open_selected_hit(row: Option<usize>) {
