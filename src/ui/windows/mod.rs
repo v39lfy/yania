@@ -41,13 +41,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ACCEL, ACCEL_VIRT_FLAGS, AppendMenuW, CREATESTRUCTW, CW_USEDEFAULT, CreateAcceleratorTableW,
     CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FCONTROL, FVIRTKEY, GWLP_USERDATA, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, HACCEL, HMENU, IDC_ARROW, IDI_APPLICATION, IDNO, IDYES, LoadCursorW,
-    LoadIconW, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetMenu, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateAcceleratorW, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_SIZE, WNDCLASSW,
-    WS_CAPTION, WS_EX_DLGMODALFRAME, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    GetWindowLongPtrW, HACCEL, HMENU, IDC_ARROW, IDCANCEL, IDI_APPLICATION, IDNO, IDYES,
+    LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_YESNOCANCEL, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetMenu, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateAcceleratorW, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY,
+    WM_SIZE, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyAcceleratorTable, WS_EX_APPWINDOW};
 use windows::core::BOOL;
@@ -60,7 +60,8 @@ use crate::store::repo::SearchHit;
 
 use super::{
     Background, EventQueue, McpRuntimeStatus, UiBotChoice, UiCommand, UiEvent, UiNotifier,
-    child_page_dir, display_node_name, group_home_page_path,
+    UpdateUiPhase, child_page_dir, display_node_name, format_download_progress,
+    group_home_page_path,
 };
 
 // ---------------------------------------------------------------------------
@@ -85,6 +86,7 @@ pub(super) const ID_COPY: u16 = 123;
 pub(super) const ID_PASTE: u16 = 124;
 pub(super) const ID_SELECT_ALL: u16 = 125;
 pub(super) const ID_ABOUT: u16 = 126;
+pub(super) const ID_CHECK_UPDATE: u16 = 127;
 
 pub(super) const ID_TREE: u16 = 200;
 pub(super) const ID_LIST: u16 = 201;
@@ -130,6 +132,7 @@ pub fn make_notifier(queue: Arc<EventQueue>) -> UiNotifier {
 pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
     let auto_start = initial_config.mcp.auto_start;
     let preferred_port = initial_config.mcp.bind.port();
+    let auto_check_update = initial_config.update.auto_check;
     let bg = super::spawn_background(initial_config)?;
 
     unsafe {
@@ -188,7 +191,14 @@ pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
             None,
         )
         .map_err(|e| YaniaError::Internal(format!("failed to create the main window: {e}")))?;
-        let state = UiState::build(hwnd, instance, bg, auto_start, preferred_port)?;
+        let state = UiState::build(
+            hwnd,
+            instance,
+            bg,
+            auto_start,
+            preferred_port,
+            auto_check_update,
+        )?;
         let font = state.font;
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(state);
@@ -564,6 +574,11 @@ pub(super) struct UiState {
     auto_start: bool,
     preferred_port: u16,
     terminating: bool,
+    auto_check_update: bool,
+    update_phase: UpdateUiPhase,
+    update_version: Option<String>,
+    update_message: String,
+    update_is_error: bool,
     drag_source: Option<i64>,
     drag_image: Option<windows::Win32::UI::Controls::HIMAGELIST>,
 }
@@ -575,6 +590,7 @@ impl UiState {
         bg: Background,
         auto_start: bool,
         preferred_port: u16,
+        auto_check_update: bool,
     ) -> Result<Self> {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let font = unsafe { util::make_font(dpi, 14, false) };
@@ -654,6 +670,11 @@ impl UiState {
             auto_start,
             preferred_port,
             terminating: false,
+            auto_check_update,
+            update_phase: UpdateUiPhase::Idle,
+            update_version: None,
+            update_message: format!("当前版本：v{}", crate::updater::current_version_string()),
+            update_is_error: false,
             drag_source: None,
             drag_image: None,
         };
@@ -1046,12 +1067,184 @@ fn apply_event(event: UiEvent) {
         UiEvent::Toast { message, is_error } => {
             set_status_now(&message, is_error);
         }
+        UiEvent::UpdateCheckStarted { manual } => {
+            with_state_mut(|s| {
+                s.update_phase = UpdateUiPhase::Checking;
+                s.update_is_error = false;
+                s.update_message = "正在检查更新…".to_string();
+            });
+            if manual {
+                set_status_now("正在检查更新…", false);
+            }
+            settings::sync_update();
+        }
+        UiEvent::UpdateAvailable { info, manual } => {
+            with_state_mut(|s| {
+                s.update_phase = UpdateUiPhase::Idle;
+                s.update_is_error = false;
+                s.update_version = Some(info.version.clone());
+                s.update_message = format!(
+                    "发现新版本 v{}（当前 v{}）",
+                    info.version, info.current_version
+                );
+            });
+            settings::sync_update();
+            let _ = manual;
+            show_update_available_windows(&info);
+        }
+        UiEvent::UpdateUpToDate { current, manual } => {
+            with_state_mut(|s| {
+                s.update_phase = UpdateUiPhase::Idle;
+                s.update_is_error = false;
+                s.update_message = format!("已是最新版本 v{current}");
+            });
+            settings::sync_update();
+            if manual {
+                let hwnd = main_window();
+                unsafe {
+                    util::info_box(
+                        hwnd,
+                        "已是最新版本",
+                        &format!("当前版本 v{current} 已是最新版本。"),
+                    )
+                };
+            } else {
+                set_status_now(&format!("已是最新版本 v{current}"), false);
+            }
+        }
+        UiEvent::UpdateCheckFailed { message, manual } => {
+            with_state_mut(|s| {
+                s.update_phase = UpdateUiPhase::Idle;
+                s.update_is_error = true;
+                s.update_message = message.clone();
+            });
+            settings::sync_update();
+            if manual {
+                let hwnd = main_window();
+                unsafe { util::error_box(hwnd, "检查更新失败", &message) };
+            } else {
+                tracing::debug!(error = %message, "silent update check failed");
+            }
+        }
+        UiEvent::UpdateDownloadProgress {
+            version,
+            downloaded,
+            total,
+        } => {
+            let text = format_download_progress(&version, downloaded, total);
+            with_state_mut(|s| {
+                s.update_phase = UpdateUiPhase::Downloading;
+                s.update_is_error = false;
+                s.update_version = Some(version.clone());
+                s.update_message = text.clone();
+            });
+            set_status_now(&text, false);
+            settings::sync_update();
+        }
+        UiEvent::UpdateReadyToInstall { version, .. } => {
+            with_state_mut(|s| {
+                s.update_phase = UpdateUiPhase::Ready;
+                s.update_is_error = false;
+                s.update_version = Some(version.clone());
+                s.update_message =
+                    format!("v{version} 已下载并通过 SHA-256 校验，重启即可完成更新");
+            });
+            settings::sync_update();
+            show_update_ready_windows(&version);
+        }
+        UiEvent::UpdateDownloadCancelled => {
+            with_state_mut(|s| {
+                s.update_phase = UpdateUiPhase::Idle;
+                s.update_is_error = false;
+                s.update_message = "已取消更新下载".to_string();
+            });
+            set_status_now("已取消更新下载", false);
+            settings::sync_update();
+        }
+        UiEvent::UpdateInstallFailed { message } => {
+            with_state_mut(|s| {
+                s.update_is_error = true;
+                s.update_message = message.clone();
+            });
+            settings::sync_update();
+            let hwnd = main_window();
+            unsafe { util::error_box(hwnd, "更新安装失败", &message) };
+        }
         UiEvent::BotsLoaded(_)
         | UiEvent::BotDetailLoaded(_)
         | UiEvent::SecretKeyCreated { .. }
         | UiEvent::OAuthConsentRequested(_)
         | UiEvent::ShutdownComplete => {}
     }
+}
+
+/// Native 3-way prompt: 是 = download, 否 = remind later, 取消 = ignore this version.
+fn show_update_available_windows(info: &crate::updater::UpdateInfo) {
+    let hwnd = main_window();
+    let text = format!(
+        "发现新版本 v{}（当前 v{}）。\n\n{}\n\n点击“是”立即下载更新，点击“否”稍后提醒，点击“取消”忽略此版本。",
+        info.version,
+        info.current_version,
+        short_notes(&info.notes)
+    );
+    let title = util::wide("发现新版本");
+    let text = util::wide(&text);
+    let result = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            util::pwstr(&text),
+            util::pwstr(&title),
+            MB_YESNOCANCEL | MB_ICONINFORMATION,
+        )
+    };
+    if result == IDYES {
+        send_command(UiCommand::DownloadUpdate(info.clone()));
+    } else if result == IDCANCEL {
+        send_command(UiCommand::IgnoreUpdateVersion(info.version.clone()));
+    }
+}
+
+fn show_update_ready_windows(version: &str) {
+    let hwnd = main_window();
+    let text = format!(
+        "新版本 v{version} 已下载并通过 SHA-256 完整性校验。\n\n点击“是”立即重启并更新，点击“否”稍后重启。"
+    );
+    let title = util::wide("更新已就绪");
+    let text = util::wide(&text);
+    let result = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            util::pwstr(&text),
+            util::pwstr(&title),
+            windows::Win32::UI::WindowsAndMessaging::MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    if result == IDYES {
+        send_command(UiCommand::InstallDownloadedUpdate);
+    }
+}
+
+fn short_notes(notes: &str) -> String {
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        return "该版本未提供更新说明。".to_string();
+    }
+    let mut out: String = trimmed.chars().take(400).collect();
+    if trimmed.chars().count() > 400 {
+        out.push('…');
+    }
+    out
+}
+
+fn check_for_updates_now() {
+    with_state_mut(|s| {
+        s.update_phase = UpdateUiPhase::Checking;
+        s.update_is_error = false;
+        s.update_message = "正在检查更新…".to_string();
+    });
+    set_status_now("正在检查更新…", false);
+    settings::sync_update();
+    send_command(UiCommand::CheckForUpdates { manual: true });
 }
 
 fn mark_dirty_now() {
@@ -1244,6 +1437,7 @@ unsafe fn install_menu(hwnd: HWND) -> (HMENU, HACCEL) {
     }
     let help = unsafe { CreatePopupMenu() }.unwrap_or_default();
     unsafe {
+        append_item(help, ID_CHECK_UPDATE, "检查更新…");
         append_item(help, ID_ABOUT, "关于 Yania");
         append_popup(menu, help, "帮助");
     }
@@ -1457,6 +1651,7 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
         ID_SETTINGS => settings::show(),
         ID_BOTS => bot_dialog::show(),
         ID_REINDEX => trigger_reindex(),
+        ID_CHECK_UPDATE => check_for_updates_now(),
         ID_QUIT => {
             let _ = initiate_shutdown_now();
         }
@@ -1516,6 +1711,7 @@ pub(super) fn action_from_menu(id: u16) {
         ID_SETTINGS => settings::show(),
         ID_BOTS => bot_dialog::show(),
         ID_REINDEX => trigger_reindex(),
+        ID_CHECK_UPDATE => check_for_updates_now(),
         ID_QUIT => {
             let _ = initiate_shutdown_now();
         }
@@ -2024,6 +2220,43 @@ pub(super) fn current_port() -> Option<u16> {
 
 pub(super) fn auto_start_enabled() -> bool {
     with_state(|s| s.auto_start).unwrap_or(false)
+}
+
+pub(super) fn auto_check_update_enabled() -> bool {
+    with_state(|s| s.auto_check_update).unwrap_or(false)
+}
+
+pub(super) fn set_auto_check_update(enabled: bool) {
+    with_state_mut(|s| s.auto_check_update = enabled);
+    send_command(UiCommand::SetAutoCheckUpdate(enabled));
+}
+
+pub(super) fn update_phase_now() -> UpdateUiPhase {
+    with_state(|s| s.update_phase).unwrap_or_default()
+}
+
+pub(super) fn update_status_text() -> String {
+    with_state(|s| s.update_message.clone()).unwrap_or_default()
+}
+
+pub(super) fn update_status_is_error() -> bool {
+    with_state(|s| s.update_is_error).unwrap_or(false)
+}
+
+pub(super) fn current_version_label() -> String {
+    format!("当前版本：v{}", crate::updater::current_version_string())
+}
+
+pub(super) fn cancel_update_download() {
+    send_command(UiCommand::CancelUpdateDownload);
+}
+
+pub(super) fn install_downloaded_update() {
+    send_command(UiCommand::InstallDownloadedUpdate);
+}
+
+pub(super) fn request_update_check() {
+    check_for_updates_now();
 }
 
 pub(super) fn current_mcp_running() -> bool {

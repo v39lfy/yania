@@ -33,6 +33,9 @@ pub mod defaults {
     pub const ACCESS_TOKEN_TTL_SECS: u64 = 900;
     pub const REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 3600;
     pub const MAX_OAUTH_CLIENTS: usize = 128;
+    pub const UPDATE_AUTO_CHECK: bool = true;
+    pub const UPDATE_REPO: &str = "v39lfy/yania";
+    pub const UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
 }
 
 /// Search strategy supported by Yania.
@@ -172,6 +175,50 @@ impl McpConfig {
     }
 }
 
+/// In-app update settings (`[update]`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpdateConfig {
+    /// Silent check on startup (subject to the cooldown below).
+    pub auto_check: bool,
+    /// GitHub repository in `owner/name` form.
+    pub repo: String,
+    /// Minimum hours between automatic checks.
+    pub check_interval_hours: u64,
+    /// Version the user asked not to be reminded about again.
+    pub ignored_version: Option<String>,
+    /// Unix seconds of the last check attempt; `0` means never checked.
+    pub last_checked_at: i64,
+    /// Optional read-only GitHub token. `YANIA_GITHUB_TOKEN` takes precedence.
+    pub token: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: defaults::UPDATE_AUTO_CHECK,
+            repo: defaults::UPDATE_REPO.to_string(),
+            check_interval_hours: defaults::UPDATE_CHECK_INTERVAL_HOURS,
+            ignored_version: None,
+            last_checked_at: 0,
+            token: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for UpdateConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateConfig")
+            .field("auto_check", &self.auto_check)
+            .field("repo", &self.repo)
+            .field("check_interval_hours", &self.check_interval_hours)
+            .field("ignored_version", &self.ignored_version)
+            .field("last_checked_at", &self.last_checked_at)
+            // Never let a token reach a log line or crash report.
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// Fully resolved runtime configuration.
 #[derive(Debug, Clone)]
 pub struct YaniaConfig {
@@ -187,6 +234,7 @@ pub struct YaniaConfig {
     pub vector_index_min_rows: usize,
     pub vector_index_kind: VectorIndexKind,
     pub mcp: McpConfig,
+    pub update: UpdateConfig,
 }
 
 impl YaniaConfig {
@@ -206,11 +254,15 @@ impl YaniaConfig {
             vector_index_min_rows: defaults::VECTOR_INDEX_MIN_ROWS,
             vector_index_kind: VectorIndexKind::default(),
             mcp: McpConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 
     pub fn validate(&self) -> Result<()> {
         self.mcp.validate()?;
+        if self.update.repo.trim().is_empty() {
+            return Err(YaniaError::Config("[update].repo must not be empty".into()));
+        }
         if self.max_chunk_chars < 64 {
             return Err(YaniaError::Config(
                 "[chunking].max_chars must be >= 64".into(),
@@ -266,6 +318,7 @@ pub struct FileConfig {
     pub chunking: Option<ChunkingSection>,
     pub watch: Option<WatchSection>,
     pub index: Option<IndexSection>,
+    pub update: Option<UpdateSection>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -313,6 +366,18 @@ pub struct IndexSection {
     pub optimize_idle_secs: Option<u64>,
     pub vector_index_min_rows: Option<usize>,
     pub vector_index_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSection {
+    pub auto_check: Option<bool>,
+    pub repo: Option<String>,
+    pub check_interval_hours: Option<u64>,
+    pub ignored_version: Option<String>,
+    pub last_checked_at: Option<i64>,
+    /// Optional read-only GitHub token (prefer `YANIA_GITHUB_TOKEN`).
+    pub token: Option<String>,
 }
 
 /// A loaded config file plus the path it came from (`None` when no file exists).
@@ -525,6 +590,110 @@ vector_index_kind = "hnsw_sq"
         assert_eq!(pick(None, Some(2), 3), 2);
         assert_eq!(pick::<usize>(None, None, 3), 3);
     }
+
+    #[test]
+    fn update_section_layers_are_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[update]
+auto_check = false
+repo = "owner/repo"
+check_interval_hours = 6
+ignored_version = "0.2.0"
+last_checked_at = 42
+token = "secret"
+"#,
+        )
+        .unwrap();
+        let loaded = load(Some(&path)).unwrap();
+        let update = loaded.config.update.as_ref().unwrap();
+        assert_eq!(update.auto_check, Some(false));
+        assert_eq!(update.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(update.check_interval_hours, Some(6));
+        assert_eq!(update.ignored_version.as_deref(), Some("0.2.0"));
+        assert_eq!(update.last_checked_at, Some(42));
+        assert_eq!(update.token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn update_preferences_preserve_unknown_keys_and_redact_token_debug() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+root = "notes"
+[update]
+repo = "owner/repo"
+check_interval_hours = 6
+token = "top-secret-token"
+[custom]
+keep = "me"
+"#,
+        )
+        .unwrap();
+
+        save_update_preferences(&path, false, Some("0.2.0"), 1_700_000_000).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = text.parse().unwrap();
+        let update = table.get("update").unwrap().as_table().unwrap();
+        assert_eq!(
+            update.get("auto_check").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            update.get("ignored_version").and_then(|v| v.as_str()),
+            Some("0.2.0")
+        );
+        assert_eq!(
+            update.get("last_checked_at").and_then(|v| v.as_integer()),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            update.get("repo").and_then(|v| v.as_str()),
+            Some("owner/repo")
+        );
+        assert_eq!(
+            update
+                .get("check_interval_hours")
+                .and_then(|v| v.as_integer()),
+            Some(6)
+        );
+        assert_eq!(
+            update.get("token").and_then(|v| v.as_str()),
+            Some("top-secret-token")
+        );
+        assert_eq!(
+            table
+                .get("custom")
+                .and_then(|v| v.as_table())
+                .and_then(|custom| custom.get("keep"))
+                .and_then(|v| v.as_str()),
+            Some("me"),
+            "unknown sections survive a preferences write"
+        );
+        assert_eq!(table.get("root").and_then(|v| v.as_str()), Some("notes"));
+
+        // Clearing the ignored version removes the key instead of writing an empty string.
+        save_update_preferences(&path, true, None, 1_700_000_100).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = text.parse().unwrap();
+        let update = table.get("update").unwrap().as_table().unwrap();
+        assert!(update.get("ignored_version").is_none());
+        assert_eq!(
+            update.get("auto_check").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let mut cfg = UpdateConfig::default();
+        cfg.token = Some("top-secret-token".into());
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("top-secret-token"));
+    }
 }
 
 /// Persist the GUI preferences a user can change at runtime: the last opened root plus the MCP
@@ -537,14 +706,7 @@ pub fn save_preferences(
     bind: SocketAddr,
     auto_start: bool,
 ) -> Result<()> {
-    let mut table: toml::Table = if path.exists() {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| YaniaError::Config(format!("failed to read {}: {e}", path.display())))?;
-        text.parse::<toml::Table>()
-            .map_err(|e| YaniaError::Config(format!("failed to parse {}: {e}", path.display())))?
-    } else {
-        toml::Table::new()
-    };
+    let mut table = read_toml_table(path)?;
 
     table.insert(
         "root".to_string(),
@@ -559,7 +721,55 @@ pub fn save_preferences(
     mcp.insert("auto_start".to_string(), toml::Value::Boolean(auto_start));
     mcp.insert("bind".to_string(), toml::Value::String(bind.to_string()));
 
-    let rendered = toml::to_string_pretty(&table)
+    write_toml_table(path, &table)
+}
+
+/// Persist the runtime-updatable `[update]` keys, preserving every other key (including
+/// `repo`, `check_interval_hours` and `token`) byte-for-value in the parsed TOML table.
+pub fn save_update_preferences(
+    path: &Path,
+    auto_check: bool,
+    ignored_version: Option<&str>,
+    last_checked_at: i64,
+) -> Result<()> {
+    let mut table = read_toml_table(path)?;
+    let update_entry = table
+        .entry("update".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let update = update_entry
+        .as_table_mut()
+        .ok_or_else(|| YaniaError::Config("[update] in the config file must be a table".into()))?;
+    update.insert("auto_check".to_string(), toml::Value::Boolean(auto_check));
+    update.insert(
+        "last_checked_at".to_string(),
+        toml::Value::Integer(last_checked_at),
+    );
+    match ignored_version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(version) => {
+            update.insert(
+                "ignored_version".to_string(),
+                toml::Value::String(version.to_string()),
+            );
+        }
+        None => {
+            update.remove("ignored_version");
+        }
+    }
+    write_toml_table(path, &table)
+}
+
+fn read_toml_table(path: &Path) -> Result<toml::Table> {
+    if !path.exists() {
+        return Ok(toml::Table::new());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| YaniaError::Config(format!("failed to read {}: {e}", path.display())))?;
+    text.parse::<toml::Table>()
+        .map_err(|e| YaniaError::Config(format!("failed to parse {}: {e}", path.display())))
+}
+
+fn write_toml_table(path: &Path, table: &toml::Table) -> Result<()> {
+    let rendered = toml::to_string_pretty(table)
         .map_err(|e| YaniaError::Config(format!("failed to serialize config: {e}")))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {

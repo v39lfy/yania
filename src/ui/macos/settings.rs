@@ -1,4 +1,4 @@
-//! Native settings sheet: knowledge-base root, MCP port/auto-start, manual reindex.
+//! Native settings sheet: knowledge-base root, MCP port/auto-start, update check, reindex.
 
 use std::cell::RefCell;
 
@@ -12,10 +12,12 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use crate::ui::UiCommand;
+use crate::ui::{UiCommand, UpdateUiPhase};
 
 use super::{
-    auto_start_enabled, current_port, send_command, set_auto_start, set_mcp_port, show_status,
+    auto_check_update_enabled, auto_start_enabled, current_port, current_version_label,
+    send_command, set_auto_start, set_mcp_port, show_status, update_phase_now,
+    update_status_is_error, update_status_text,
 };
 
 thread_local! {
@@ -27,8 +29,14 @@ struct SettingsState {
     _target: Retained<SettingsTarget>,
     root_label: Retained<NSTextField>,
     port_field: Retained<NSTextField>,
-    auto_check: Retained<NSButton>,
+    mcp_auto_check: Retained<NSButton>,
     status: Retained<NSTextField>,
+    version_label: Retained<NSTextField>,
+    auto_update_check: Retained<NSButton>,
+    update_status: Retained<NSTextField>,
+    check_update: Retained<NSButton>,
+    cancel_download: Retained<NSButton>,
+    restart_update: Retained<NSButton>,
 }
 
 pub fn show() {
@@ -46,15 +54,16 @@ pub fn show() {
     state.window.makeKeyAndOrderFront(None);
     NSApplication::sharedApplication(mtm).activate();
     SETTINGS.with(|cell| *cell.borrow_mut() = Some(state));
+    sync_update();
 }
 
 fn refresh() {
-    let Some((root_label, port_field, auto_check)) = SETTINGS.with(|cell| {
+    let Some((root_label, port_field, mcp_auto_check)) = SETTINGS.with(|cell| {
         cell.borrow().as_ref().map(|state| {
             (
                 state.root_label.clone(),
                 state.port_field.clone(),
-                state.auto_check.clone(),
+                state.mcp_auto_check.clone(),
             )
         })
     }) else {
@@ -67,11 +76,58 @@ fn refresh() {
     if let Some(port) = port {
         port_field.setStringValue(&NSString::from_str(&port.to_string()));
     }
-    auto_check.setState(if auto {
+    mcp_auto_check.setState(if auto {
         NSControlStateValueOn
     } else {
         NSControlStateValueOff
     });
+    sync_update();
+}
+
+/// Mirror the background update state into the inline settings controls. All state is copied out
+/// of the `RefCell` before any AppKit call so re-entrant layout cannot panic.
+pub(super) fn sync_update() {
+    let Some((
+        auto_check,
+        version_label,
+        update_status,
+        check_update,
+        cancel_download,
+        restart_update,
+    )) = SETTINGS.with(|cell| {
+        cell.borrow().as_ref().map(|state| {
+            (
+                state.auto_update_check.clone(),
+                state.version_label.clone(),
+                state.update_status.clone(),
+                state.check_update.clone(),
+                state.cancel_download.clone(),
+                state.restart_update.clone(),
+            )
+        })
+    })
+    else {
+        return;
+    };
+    let enabled = auto_check_update_enabled();
+    let phase = update_phase_now();
+    let message = update_status_text();
+    let is_error = update_status_is_error();
+
+    auto_check.setState(if enabled {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    version_label.setStringValue(&NSString::from_str(&current_version_label()));
+    set_status_field(&update_status, &message, is_error);
+    let downloading = phase == UpdateUiPhase::Downloading;
+    let ready = phase == UpdateUiPhase::Ready;
+    check_update.setEnabled(!downloading);
+    cancel_download.setHidden(!downloading);
+    cancel_download.setEnabled(downloading);
+    restart_update.setHidden(!ready);
+    restart_update.setEnabled(ready);
 }
 
 impl SettingsState {
@@ -79,7 +135,7 @@ impl SettingsState {
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(620.0, 330.0)),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(620.0, 540.0)),
                 NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
                 NSBackingStoreType::Buffered,
                 false,
@@ -91,18 +147,83 @@ impl SettingsState {
         let content = NSView::new(mtm);
         content.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(620.0, 330.0),
+            NSSize::new(620.0, 540.0),
         ));
         window.setContentView(Some(&content));
 
         let target = SettingsTarget::new(mtm);
 
-        let root_title = label(mtm, "知识库目录", 16.0, 288.0, 560.0);
+        // ---- Update section -------------------------------------------------
+        let update_title = label(mtm, "应用更新", 16.0, 506.0, 560.0);
+        content.addSubview(&update_title);
+
+        let version_label = NSTextField::wrappingLabelWithString(
+            &NSString::from_str(&current_version_label()),
+            mtm,
+        );
+        version_label.setFrame(NSRect::new(
+            NSPoint::new(16.0, 478.0),
+            NSSize::new(588.0, 20.0),
+        ));
+        version_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        content.addSubview(&version_label);
+
+        let auto_update_check = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("启动时自动检查更新"),
+                Some(&target),
+                Some(sel!(performAction:)),
+                mtm,
+            )
+        };
+        auto_update_check.setButtonType(NSButtonType::Switch);
+        auto_update_check.setTag(6);
+        auto_update_check.setState(if auto_check_update_enabled() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        auto_update_check.setFrame(NSRect::new(
+            NSPoint::new(16.0, 450.0),
+            NSSize::new(280.0, 24.0),
+        ));
+        content.addSubview(&auto_update_check);
+
+        let check_update = button(mtm, "检查更新", 5, &target);
+        check_update.setFrame(NSRect::new(
+            NSPoint::new(16.0, 414.0),
+            NSSize::new(100.0, 28.0),
+        ));
+        content.addSubview(&check_update);
+
+        let cancel_download = button(mtm, "取消下载", 7, &target);
+        cancel_download.setFrame(NSRect::new(
+            NSPoint::new(126.0, 414.0),
+            NSSize::new(100.0, 28.0),
+        ));
+        cancel_download.setHidden(true);
+        content.addSubview(&cancel_download);
+
+        let restart_update = button(mtm, "立即重启并更新", 8, &target);
+        restart_update.setFrame(NSRect::new(
+            NSPoint::new(236.0, 414.0),
+            NSSize::new(150.0, 28.0),
+        ));
+        restart_update.setHidden(true);
+        content.addSubview(&restart_update);
+
+        let update_status = label(mtm, &update_status_text(), 16.0, 382.0, 588.0);
+        update_status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        update_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        content.addSubview(&update_status);
+
+        // ---- Knowledge base -------------------------------------------------
+        let root_title = label(mtm, "知识库目录", 16.0, 344.0, 560.0);
         content.addSubview(&root_title);
         let root_label =
             NSTextField::wrappingLabelWithString(&NSString::from_str(&super::root_label()), mtm);
         root_label.setFrame(NSRect::new(
-            NSPoint::new(16.0, 246.0),
+            NSPoint::new(16.0, 302.0),
             NSSize::new(588.0, 36.0),
         ));
         root_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
@@ -110,12 +231,13 @@ impl SettingsState {
         content.addSubview(&root_label);
         let choose = button(mtm, "选择目录…", 1, &target);
         choose.setFrame(NSRect::new(
-            NSPoint::new(16.0, 210.0),
+            NSPoint::new(16.0, 266.0),
             NSSize::new(120.0, 28.0),
         ));
         content.addSubview(&choose);
 
-        let port_title = label(mtm, "MCP 端口（仅监听 127.0.0.1）", 16.0, 168.0, 320.0);
+        // ---- MCP ------------------------------------------------------------
+        let port_title = label(mtm, "MCP 端口（仅监听 127.0.0.1）", 16.0, 224.0, 320.0);
         content.addSubview(&port_title);
         let port_field = NSTextField::textFieldWithString(
             &NSString::from_str(
@@ -126,22 +248,22 @@ impl SettingsState {
             mtm,
         );
         port_field.setFrame(NSRect::new(
-            NSPoint::new(16.0, 132.0),
+            NSPoint::new(16.0, 188.0),
             NSSize::new(100.0, 26.0),
         ));
         content.addSubview(&port_field);
         let apply_port = button(mtm, "应用端口", 2, &target);
         apply_port.setFrame(NSRect::new(
-            NSPoint::new(126.0, 130.0),
+            NSPoint::new(126.0, 186.0),
             NSSize::new(100.0, 28.0),
         ));
         content.addSubview(&apply_port);
-        let hint = label(mtm, "修改端口会重启 MCP 服务", 236.0, 135.0, 360.0);
+        let hint = label(mtm, "修改端口会重启 MCP 服务", 236.0, 191.0, 360.0);
         hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
         content.addSubview(&hint);
 
-        let auto_check = unsafe {
+        let mcp_auto_check = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("登录时自动启动 MCP"),
                 Some(&target),
@@ -149,27 +271,27 @@ impl SettingsState {
                 mtm,
             )
         };
-        auto_check.setButtonType(NSButtonType::Switch);
-        auto_check.setTag(3);
-        auto_check.setState(if auto_start_enabled() {
+        mcp_auto_check.setButtonType(NSButtonType::Switch);
+        mcp_auto_check.setTag(3);
+        mcp_auto_check.setState(if auto_start_enabled() {
             NSControlStateValueOn
         } else {
             NSControlStateValueOff
         });
-        auto_check.setFrame(NSRect::new(
-            NSPoint::new(16.0, 88.0),
+        mcp_auto_check.setFrame(NSRect::new(
+            NSPoint::new(16.0, 144.0),
             NSSize::new(260.0, 24.0),
         ));
-        content.addSubview(&auto_check);
+        content.addSubview(&mcp_auto_check);
 
         let reindex = button(mtm, "立即重建索引", 4, &target);
         reindex.setFrame(NSRect::new(
-            NSPoint::new(16.0, 44.0),
+            NSPoint::new(16.0, 100.0),
             NSSize::new(140.0, 28.0),
         ));
         content.addSubview(&reindex);
 
-        let status = label(mtm, "", 16.0, 12.0, 588.0);
+        let status = label(mtm, "", 16.0, 40.0, 588.0);
         status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         status.setTextColor(Some(&NSColor::secondaryLabelColor()));
         content.addSubview(&status);
@@ -179,8 +301,14 @@ impl SettingsState {
             _target: target,
             root_label,
             port_field,
-            auto_check,
+            mcp_auto_check,
             status,
+            version_label,
+            auto_update_check,
+            update_status,
+            check_update,
+            cancel_download,
+            restart_update,
         })
     }
 }
@@ -259,18 +387,42 @@ fn apply_port() {
 }
 
 fn toggle_auto() {
-    let Some(auto_check) =
-        SETTINGS.with(|cell| cell.borrow().as_ref().map(|s| s.auto_check.clone()))
+    let Some(mcp_auto_check) =
+        SETTINGS.with(|cell| cell.borrow().as_ref().map(|s| s.mcp_auto_check.clone()))
     else {
         return;
     };
-    let enabled = auto_check.state() == NSControlStateValueOn;
+    let enabled = mcp_auto_check.state() == NSControlStateValueOn;
     set_auto_start(enabled);
     show_status(
         if enabled {
             "已开启 MCP 自动启动"
         } else {
             "已关闭 MCP 自动启动"
+        },
+        false,
+    );
+}
+
+fn toggle_auto_update() {
+    let Some(auto_update_check) =
+        SETTINGS.with(|cell| cell.borrow().as_ref().map(|s| s.auto_update_check.clone()))
+    else {
+        return;
+    };
+    let enabled = auto_update_check.state() == NSControlStateValueOn;
+    super::set_auto_check_update(enabled);
+    let Some(status) =
+        SETTINGS.with(|cell| cell.borrow().as_ref().map(|s| s.update_status.clone()))
+    else {
+        return;
+    };
+    set_status_field(
+        &status,
+        if enabled {
+            "已开启启动时自动检查更新"
+        } else {
+            "已关闭启动时自动检查更新"
         },
         false,
     );
@@ -308,6 +460,10 @@ define_class!(
                         set_status_field(&status, "已提交重建索引任务", false);
                     }
                 }
+                5 => super::request_update_check(),
+                6 => toggle_auto_update(),
+                7 => super::cancel_update_download(),
+                8 => super::install_downloaded_update(),
                 _ => {}
             }
         }

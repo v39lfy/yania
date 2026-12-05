@@ -105,13 +105,26 @@ optimize_commit_threshold = 50
 optimize_idle_secs = 300
 vector_index_min_rows = 10000
 vector_index_kind = "ivf_pq"
+
+[update]
+auto_check = true                       # check silently after startup (default: true)
+repo = "v39lfy/yania"                   # GitHub owner/repo that publishes releases
+check_interval_hours = 24               # automatic-check cooldown
+# ignored_version = "0.2.0"             # skip this version unless checked manually
+# last_checked_at = 0                   # Unix seconds, written by the app
+# token = "ghp_..."                     # optional; prefer $YANIA_GITHUB_TOKEN
 ```
+
+`YANIA_GITHUB_TOKEN` (read-only public access needs no token) takes precedence over
+`[update].token`; the token is never logged and is redacted from config `Debug` output. Update
+preferences (`auto_check`, `ignored_version`, `last_checked_at`) are stored in `[update]`, with
+unknown keys preserved.
 
 Data directory default: `<root>/.yania`. It contains `lancedb/`, `wiki_catalog.db`, and
 `bot_auth.db`. Keep it out of version control.
 
-GUI preference changes (last root, MCP auto-start/port) are written back to the same config file
-with unknown keys preserved.
+GUI preference changes (last root, MCP auto-start/port, update auto-check/ignored version) are
+written back to the same config file with unknown keys preserved.
 
 ---
 
@@ -147,6 +160,36 @@ the Settings window** — there is no `Cmd/Ctrl+O` shortcut.
 - **Windows file locking**: RichEdit holds only the in-memory buffer; saves go through the DAO to
   disk. Antivirus/indexers can briefly lock a freshly written file — retry is handled by the
   watcher, but **【需在 Windows 真机验证】** with Defender enabled.
+
+### Application updates
+
+The `update-check` feature (part of the default build; `--no-default-features` stays fully
+offline and reports “当前构建未启用更新检查”) checks GitHub Releases for `v39lfy/yania`:
+
+- Three seconds after startup the app checks silently if `[update].auto_check` is true, the
+  24-hour cooldown (`check_interval_hours`) has elapsed, and the latest version is not the
+  ignored one. Manual checks are available from **Yania → 检查更新…** (macOS) and
+  **帮助 → 检查更新…** (Windows) and ignore both cooldown and ignored version.
+- Version comparison uses a self-contained SemVer parser (`v?MAJOR.MINOR.PATCH[-PRERELEASE]`);
+  final releases sort above prereleases. Draft and prerelease GitHub releases are skipped.
+- The platform asset is matched exactly (`-macos-arm64.dmg`, `-macos-x86_64.dmg`,
+  `-windows-x86_64.msi`) and its `SHA256SUMS.txt` entry is fetched. Downloads stream to
+  `<cache_dir>/updates/<version>/<asset>.part`, hashing incrementally; the hash is compared in
+  constant time before an atomic rename. A missing or mismatched checksum deletes the partial
+  file — **an unverified file is never installed**. Cancelling also removes the partial file.
+- HTTP redirects are allowed only over HTTPS and only to `github.com`,
+  `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, and `api.github.com`;
+  production URLs are never plain HTTP.
+- **One-click restart (macOS)**: when running from `Yania.app`, the app writes an argv-only
+  `apply-update.sh` under the cache directory, launches it detached, and exits. The script waits
+  up to 30 s for the old PID, attaches the DMG with `hdiutil`, checks the new binary, copies it
+  with `ditto`, keeps a backup for rollback, clears quarantine, detaches, reopens the app, and
+  deletes itself. A bare binary or a read-only parent directory falls back to opening the DMG in
+  Finder.
+- **One-click restart (Windows) 【需在 Windows 真机验证】**: `apply-update.ps1` is launched
+  hidden (`CREATE_NO_WINDOW | DETACHED_PROCESS`), waits for the old PID, runs
+  `msiexec /i <msi> /passive /norestart`, restarts the app on exit codes 0 or 3010, and removes
+  itself. The MSI self-upgrade has not been exercised on real Windows hardware.
 
 ---
 
@@ -376,12 +419,15 @@ require anything on this development machine beyond `git`).
 ### Cutting a release
 
 ```bash
+# Cargo.toml [package].version must match the tag without `v`; the workflow fails otherwise.
 git tag v0.1.0           # pick a meaningful version (or v0.1.0-rc.1 for a prerelease)
 git push origin v0.1.0
 ```
 
-The `Release` workflow then builds the three legs, attaches the two `.dmg` images, the `.msi`
-installer and `SHA256SUMS.txt` to a GitHub Release, and generates release notes.
+The Release workflow verifies that the `v*` tag equals `Cargo.toml`'s `[package].version` before
+building, so the version embedded by `env!("CARGO_PKG_VERSION")` and used by the in-app updater
+always matches the published release. It then builds the three legs, attaches the two `.dmg`
+images, the `.msi` installer and `SHA256SUMS.txt` to a GitHub Release, and generates release notes.
 **Prereleases:** if the tag contains a `-` (e.g. `v0.1.0-rc.1`, `v0.1.0-beta.1`), the Release is
 automatically marked as a prerelease.
 

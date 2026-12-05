@@ -29,6 +29,7 @@ use crate::dao::{FileRecord, MoveRequest};
 use crate::error::Result;
 use crate::indexer::worker::IndexerStatus;
 use crate::store::repo::SearchHit;
+use crate::updater::UpdateInfo;
 
 /// Bound on queued UI work; posting from the background never blocks the runtime indefinitely.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 128;
@@ -122,6 +123,32 @@ pub fn format_unix_ms(ms: i64) -> String {
         return "—".to_string();
     }
     format_unix_secs(ms.div_euclid(1_000))
+}
+
+/// High-level update state shared by both native frontends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateUiPhase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Ready,
+}
+
+/// One-line progress text, e.g. `正在下载 v0.2.0… 18.4 / 48.2 MB (38%)`.
+pub fn format_download_progress(version: &str, downloaded: u64, total: Option<u64>) -> String {
+    const MB: f64 = 1_048_576.0;
+    match total.filter(|total| *total > 0) {
+        Some(total) => {
+            let percent = ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+            format!(
+                "正在下载 v{version}… {:.1} / {:.1} MB ({percent:.0}%)",
+                downloaded as f64 / MB,
+                total as f64 / MB
+            )
+        }
+        None => format!("正在下载 v{version}… {:.1} MB", downloaded as f64 / MB),
+    }
 }
 
 /// Display label for an OAuth token's client column: `Name (short-client-id)` when the client
@@ -292,6 +319,20 @@ pub enum UiCommand {
         rules: Vec<AclRule>,
     },
     TriggerReindex,
+    /// Check GitHub Releases. `manual` distinguishes an explicit user request (errors and
+    /// "up to date" are shown) from the silent startup check.
+    CheckForUpdates {
+        manual: bool,
+    },
+    /// Download and verify the selected release in the background.
+    DownloadUpdate(UpdateInfo),
+    CancelUpdateDownload,
+    /// Ask the platform helper to replace the app and relaunch.
+    InstallDownloadedUpdate,
+    /// Persist `[update].ignored_version`.
+    IgnoreUpdateVersion(String),
+    /// Persist `[update].auto_check`.
+    SetAutoCheckUpdate(bool),
     /// Internal debounce wake-up; carries the query generation it belongs to.
     RunSearch {
         query: String,
@@ -335,6 +376,34 @@ pub enum UiEvent {
     Toast {
         message: String,
         is_error: bool,
+    },
+    UpdateCheckStarted {
+        manual: bool,
+    },
+    UpdateAvailable {
+        info: UpdateInfo,
+        manual: bool,
+    },
+    UpdateUpToDate {
+        current: String,
+        manual: bool,
+    },
+    UpdateCheckFailed {
+        message: String,
+        manual: bool,
+    },
+    UpdateDownloadProgress {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    UpdateReadyToInstall {
+        version: String,
+        installer_path: PathBuf,
+    },
+    UpdateDownloadCancelled,
+    UpdateInstallFailed {
+        message: String,
     },
     /// Background cleanup (indexer, MCP, watchers) has finished; the platform may now terminate.
     ShutdownComplete,

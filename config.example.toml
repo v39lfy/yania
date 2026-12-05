@@ -35,3 +35,18 @@ optimize_commit_threshold = 50
 optimize_idle_secs = 300
 vector_index_min_rows = 10000
 vector_index_kind = "ivf_pq"
+
+[update]
+# 启动时静默检查 GitHub Releases（受 check_interval_hours 冷却期约束）
+auto_check = true
+# 版本源仓库（owner/name）
+repo = "v39lfy/yania"
+# 自动检查的最小间隔（小时）
+check_interval_hours = 24
+# 用户选择“忽略此版本”后写入；留空表示不忽略
+# ignored_version = "0.2.0"
+# 上次检查时间（Unix 秒，由应用自动维护）
+# last_checked_at = 0
+# 可选只读 GitHub Token（公开仓库无需填写；优先读取环境变量 YANIA_GITHUB_TOKEN，
+# 切勿把 Token 提交到版本库）
+# token = ""

@@ -26,10 +26,11 @@ use crate::fs::{FileSystem, LocalFileSystem};
 use crate::indexer::{IndexerHandle, RunningIndexer, start_live_indexer};
 use crate::mcp::http::{HttpOptions, serve_http_with_dao};
 use crate::store::LanceStore;
+use crate::updater::{self, UpdateError, UpdateInfo};
 
 use super::{
     BotDetail, BotInfo, ConsentBotInfo, ConsentPromptData, EventQueue, McpRuntimeStatus,
-    OauthTokenInfo, SecretKeyInfo, UiBotChoice, UiCommand, UiEvent, UiNotifier,
+    OauthTokenInfo, SecretKeyInfo, UiBotChoice, UiCommand, UiEvent, UiNotifier, now_unix_secs,
 };
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(220);
@@ -204,6 +205,12 @@ pub struct AppController {
     mcp: Option<McpTask>,
     selected: Option<i64>,
     search_generation: u64,
+    /// Download task currently running, so a cancel command can stop it.
+    update_download: Option<CancellationToken>,
+    /// Version + deterministic installer path for the latest download attempt.
+    pending_install: Option<(String, PathBuf)>,
+    /// Set when a detached helper will replace the app; the loop then shuts down gracefully.
+    pending_restart: bool,
 }
 
 impl AppController {
@@ -221,6 +228,9 @@ impl AppController {
             mcp: None,
             selected: None,
             search_generation: 0,
+            update_download: None,
+            pending_install: None,
+            pending_restart: false,
         }
     }
 
@@ -433,6 +443,40 @@ impl AppController {
                 rules,
             } => self.resolve_consent(&consent_id, approve, bot_choice, rules),
             UiCommand::TriggerReindex => self.trigger_reindex().await,
+            UiCommand::CheckForUpdates { manual } => {
+                self.begin_update_check(manual, Duration::ZERO)
+            }
+            UiCommand::DownloadUpdate(info) => self.begin_update_download(info),
+            UiCommand::CancelUpdateDownload => {
+                if let Some(token) = self.update_download.take() {
+                    token.cancel();
+                }
+            }
+            UiCommand::InstallDownloadedUpdate => self.install_downloaded_update(),
+            UiCommand::IgnoreUpdateVersion(version) => {
+                self.config_template.update.ignored_version = Some(version);
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.config.update.ignored_version =
+                        self.config_template.update.ignored_version.clone();
+                }
+                self.persist_update_preferences();
+                self.toast("已忽略该版本，不再自动提醒", false);
+            }
+            UiCommand::SetAutoCheckUpdate(enabled) => {
+                self.config_template.update.auto_check = enabled;
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.config.update.auto_check = enabled;
+                }
+                self.persist_update_preferences();
+                self.toast(
+                    if enabled {
+                        "已开启启动时自动检查更新"
+                    } else {
+                        "已关闭启动时自动检查更新"
+                    },
+                    false,
+                );
+            }
             UiCommand::Shutdown => {}
         }
     }
@@ -440,6 +484,7 @@ impl AppController {
     /// Run the command loop. Debounces searches and owns shutdown ordering.
     pub async fn run_with_runtime(mut self, mut commands: mpsc::Receiver<UiCommand>) {
         self.initialize().await;
+        self.maybe_schedule_auto_check();
         let (search_tx, mut search_rx) = mpsc::channel::<UiCommand>(16);
         loop {
             let command = tokio::select! {
@@ -478,7 +523,14 @@ impl AppController {
                     }
                 }
                 UiCommand::Shutdown => break,
-                other => self.dispatch(other).await,
+                other => {
+                    self.dispatch(other).await;
+                    if self.pending_restart {
+                        // A detached helper is waiting for this PID; run the normal graceful
+                        // shutdown so SQLite/LanceDB/MCP flush before the process exits.
+                        break;
+                    }
+                }
             }
         }
         self.stop_mcp().await;
@@ -593,6 +645,126 @@ impl AppController {
                 self.reload_tree().await;
             }
             Err(err) => self.toast(format!("重建索引失败: {err}"), true),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Update check / download / install
+    // ------------------------------------------------------------------
+
+    /// Schedule the silent startup check when the cooldown allows it. The actual request runs
+    /// three seconds later so first-window setup is never delayed by the network.
+    fn maybe_schedule_auto_check(&mut self) {
+        if updater::should_auto_check(&self.config_template.update, now_unix_secs()) {
+            self.begin_update_check(false, Duration::from_secs(3));
+        }
+    }
+
+    fn begin_update_check(&mut self, manual: bool, delay: Duration) {
+        let now = now_unix_secs();
+        self.config_template.update.last_checked_at = now;
+        if let Some(ws) = self.workspace.as_mut() {
+            ws.config.update.last_checked_at = now;
+        }
+        let update_cfg = self.config_template.update.clone();
+        let ignored = update_cfg.ignored_version.clone();
+        let notifier = self.notifier.clone();
+        let config_path = self.config_path.clone();
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            // Record the attempt (not just success) so a flaky network cannot cause a check on
+            // every launch. The token is never part of this write.
+            if let Err(err) = config::save_update_preferences(
+                &config_path,
+                update_cfg.auto_check,
+                ignored.as_deref(),
+                now,
+            ) {
+                tracing::warn!(error = %err, "failed to persist update check timestamp");
+            }
+            run_update_check(update_cfg, ignored, manual, notifier).await;
+        });
+    }
+
+    fn begin_update_download(&mut self, info: UpdateInfo) {
+        if let Some(token) = self.update_download.take() {
+            token.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.update_download = Some(cancel.clone());
+        let version = info.version.clone();
+        let expected = updater::expected_install_path(&info);
+        self.pending_install = Some((version.clone(), expected));
+        let token = updater::resolve_token(&self.config_template.update);
+        let notifier = self.notifier.clone();
+        tokio::spawn(async move {
+            let update_root = updater::default_updates_root();
+            let progress_notifier = notifier.clone();
+            let progress_version = version.clone();
+            let result = updater::download_update(
+                &info,
+                &update_root,
+                token.as_deref(),
+                cancel.clone(),
+                move |downloaded, total| {
+                    progress_notifier.post(UiEvent::UpdateDownloadProgress {
+                        version: progress_version.clone(),
+                        downloaded,
+                        total,
+                    });
+                },
+            )
+            .await;
+            match result {
+                Ok(installer_path) => notifier.post(UiEvent::UpdateReadyToInstall {
+                    version,
+                    installer_path,
+                }),
+                Err(UpdateError::Cancelled) => notifier.post(UiEvent::UpdateDownloadCancelled),
+                Err(err) => notifier.post(UiEvent::Toast {
+                    message: format!("下载更新失败: {err}"),
+                    is_error: true,
+                }),
+            }
+        });
+    }
+
+    fn install_downloaded_update(&mut self) {
+        let Some((version, installer_path)) = self.pending_install.clone() else {
+            self.notifier.post(UiEvent::UpdateInstallFailed {
+                message: "没有可安装的更新，请先下载".to_string(),
+            });
+            return;
+        };
+        if !installer_path.is_file() {
+            self.notifier.post(UiEvent::UpdateInstallFailed {
+                message: format!("安装包不存在: {}", installer_path.display()),
+            });
+            return;
+        }
+        match updater::spawn_apply_and_restart(&installer_path) {
+            Ok(updater::ApplyOutcome::Restarting) => {
+                self.toast(format!("更新助手已启动，正在重启并安装 v{version}…"), false);
+                self.pending_restart = true;
+            }
+            Ok(updater::ApplyOutcome::OpenedInstaller(message)) => self.toast(message, false),
+            Err(err) => self.notifier.post(UiEvent::UpdateInstallFailed {
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn persist_update_preferences(&self) {
+        let update = &self.config_template.update;
+        if let Err(err) = config::save_update_preferences(
+            &self.config_path,
+            update.auto_check,
+            update.ignored_version.as_deref(),
+            update.last_checked_at,
+        ) {
+            self.toast(format!("保存更新设置失败: {err}"), true);
         }
     }
 
@@ -915,6 +1087,42 @@ fn build_bot_detail(auth: &AuthService, bot_id: i64) -> Result<BotDetail> {
         secret_keys,
         tokens,
     })
+}
+
+/// Run one check and post the resulting events. Automatic checks stay silent on errors and on
+/// versions the user chose to ignore; manual checks always report.
+async fn run_update_check(
+    update_cfg: crate::config::UpdateConfig,
+    ignored: Option<String>,
+    manual: bool,
+    notifier: UiNotifier,
+) {
+    notifier.post(UiEvent::UpdateCheckStarted { manual });
+    match updater::check_for_update(&update_cfg).await {
+        Ok(Some(info)) => {
+            if updater::should_alert(&info, ignored.as_deref(), manual) {
+                notifier.post(UiEvent::UpdateAvailable { info, manual });
+            }
+        }
+        Ok(None) => {
+            if manual {
+                notifier.post(UiEvent::UpdateUpToDate {
+                    current: updater::current_version_string().to_string(),
+                    manual,
+                });
+            }
+        }
+        Err(err) => {
+            if manual {
+                notifier.post(UiEvent::UpdateCheckFailed {
+                    message: err.to_string(),
+                    manual,
+                });
+            } else {
+                tracing::debug!(error = %err, "silent update check failed");
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1419,5 +1627,118 @@ mod tests {
         }
 
         finish(&mut controller).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_preferences_persist_and_unknown_keys_survive() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[update]
+repo = "owner/repo"
+check_interval_hours = 6
+token = "never-log-this"
+[custom]
+keep = "me"
+"#,
+        )
+        .unwrap();
+        let (mut controller, queue) = controller(temp.path());
+
+        controller
+            .dispatch(UiCommand::SetAutoCheckUpdate(false))
+            .await;
+        controller
+            .dispatch(UiCommand::IgnoreUpdateVersion("0.2.0".to_string()))
+            .await;
+
+        let table: toml::Table = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let update = table.get("update").unwrap().as_table().unwrap();
+        assert_eq!(
+            update.get("auto_check").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            update.get("ignored_version").and_then(|v| v.as_str()),
+            Some("0.2.0")
+        );
+        assert_eq!(
+            update.get("repo").and_then(|v| v.as_str()),
+            Some("owner/repo")
+        );
+        assert_eq!(
+            update
+                .get("check_interval_hours")
+                .and_then(|v| v.as_integer()),
+            Some(6)
+        );
+        assert_eq!(
+            update.get("token").and_then(|v| v.as_str()),
+            Some("never-log-this")
+        );
+        assert_eq!(
+            table
+                .get("custom")
+                .and_then(|v| v.as_table())
+                .and_then(|custom| custom.get("keep"))
+                .and_then(|v| v.as_str()),
+            Some("me")
+        );
+
+        controller
+            .dispatch(UiCommand::InstallDownloadedUpdate)
+            .await;
+        let events = drain(&queue);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, UiEvent::UpdateInstallFailed { .. })),
+            "installing without a downloaded package reports a clear failure: {events:#?}"
+        );
+
+        finish(&mut controller).await;
+    }
+
+    #[cfg(not(feature = "update-check"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_build_reports_disabled_manual_update_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut controller, queue) = controller(temp.path());
+        controller
+            .dispatch(UiCommand::CheckForUpdates { manual: true })
+            .await;
+
+        let mut failure = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            for event in drain(&queue) {
+                if let UiEvent::UpdateCheckFailed { message, manual } = event {
+                    failure = Some((message, manual));
+                }
+            }
+            if failure.is_some() {
+                break;
+            }
+        }
+        let (message, manual) = failure.expect("offline build reports the disabled feature");
+        assert!(manual);
+        assert!(message.contains("未启用更新检查"), "{message}");
+        finish(&mut controller).await;
+    }
+
+    #[test]
+    fn cooldown_gate_allows_first_check_then_waits() {
+        let mut cfg = crate::config::UpdateConfig::default();
+        let now = 2_000_000;
+        assert!(crate::updater::should_auto_check(&cfg, now));
+        cfg.last_checked_at = now - 60;
+        assert!(!crate::updater::should_auto_check(&cfg, now));
+        cfg.last_checked_at = now - 24 * 3_600;
+        assert!(crate::updater::should_auto_check(&cfg, now));
     }
 }

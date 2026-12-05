@@ -18,5 +18,6 @@ pub mod indexer;
 pub mod mcp;
 pub mod store;
 pub mod ui;
+pub mod updater;
 
 pub use error::{Result, YaniaError};

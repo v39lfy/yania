@@ -69,13 +69,20 @@ jobs:
         id: version
         shell: bash
         run: |
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             version="${GITHUB_REF_NAME#v}"
+            # The released tag must name exactly the version compiled into the binary:
+            # the in-app updater compares `CARGO_PKG_VERSION` against GitHub releases.
+            if [[ "$version" != "$cargo_version" ]]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml [package].version '${cargo_version}'" >&2
+              exit 1
+            fi
           else
-            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+            version="$cargo_version"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Resolved version: $version"
+          echo "Resolved version: $version (Cargo.toml: $cargo_version)"
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}

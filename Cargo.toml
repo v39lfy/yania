@@ -7,11 +7,13 @@ description = "Native desktop Markdown knowledge base with an embedded increment
 license = "MIT"
 
 [features]
-default = ["local-embedder"]
+default = ["local-embedder", "update-check"]
 # Statically embedded ONNX Runtime via fastembed (no runtime dylib required).
 local-embedder = ["dep:fastembed"]
 # Optional OpenAI-compatible HTTP /v1/embeddings backend.
 remote-embedder = ["dep:reqwest"]
+# In-app update check + streaming download (reuses the optional reqwest dependency).
+update-check = ["dep:reqwest"]
 
 [dependencies]
 # Async runtime (minimal features).

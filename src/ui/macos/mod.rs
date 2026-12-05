@@ -20,12 +20,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationTerminateReply, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSButton, NSColor, NSControl, NSFont, NSMenu, NSMenuItem, NSModalResponse,
-    NSRectFill, NSSearchField, NSSegmentedControl, NSSplitView, NSSplitViewDelegate,
-    NSTextDelegate, NSTextField, NSTextViewDelegate, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSControl, NSFont, NSMenu,
+    NSMenuItem, NSModalResponse, NSRectFill, NSSearchField, NSSegmentedControl, NSSplitView,
+    NSSplitViewDelegate, NSTextDelegate, NSTextField, NSTextViewDelegate, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSInteger, NSNotification, NSNumber, NSOperationQueue, NSPoint, NSRect,
@@ -40,8 +40,8 @@ use crate::store::repo::SearchHit;
 
 use super::Background;
 use super::{
-    EventQueue, McpRuntimeStatus, UiBotChoice, UiCommand, UiEvent, UiNotifier, child_page_dir,
-    display_node_name, group_home_page_path,
+    EventQueue, McpRuntimeStatus, UiBotChoice, UiCommand, UiEvent, UiNotifier, UpdateUiPhase,
+    child_page_dir, display_node_name, format_download_progress, group_home_page_path,
 };
 
 // ---------------------------------------------------------------------------
@@ -69,6 +69,7 @@ pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
 
     let auto_start = initial_config.mcp.auto_start;
     let preferred_port = initial_config.mcp.bind.port();
+    let auto_check_update = initial_config.update.auto_check;
     let bg = super::spawn_background(initial_config)?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -76,7 +77,15 @@ pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
     let target = ActionTarget::new(mtm);
     install_menu_bar(mtm, &app, &target);
 
-    let state = UiState::build(mtm, app.clone(), target, bg, auto_start, preferred_port)?;
+    let state = UiState::build(
+        mtm,
+        app.clone(),
+        target,
+        bg,
+        auto_start,
+        preferred_port,
+        auto_check_update,
+    )?;
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
@@ -565,12 +574,209 @@ fn apply_event(event: UiEvent) {
         UiEvent::Toast { message, is_error } => {
             set_status_ui(&message, is_error);
         }
+        UiEvent::UpdateCheckStarted { manual } => {
+            with_state_mut_opt(|s| {
+                s.update_phase = UpdateUiPhase::Checking;
+                s.update_is_error = false;
+                s.update_message = "正在检查更新…".to_string();
+            });
+            if manual {
+                set_status_ui("正在检查更新…", false);
+            }
+            settings::sync_update();
+        }
+        UiEvent::UpdateAvailable { info, manual } => {
+            with_state_mut_opt(|s| {
+                s.update_phase = UpdateUiPhase::Idle;
+                s.update_is_error = false;
+                s.update_version = Some(info.version.clone());
+                s.update_message = format!(
+                    "发现新版本 v{}（当前 v{}）",
+                    info.version, info.current_version
+                );
+            });
+            settings::sync_update();
+            show_update_available_ui(&info, manual);
+        }
+        UiEvent::UpdateUpToDate { current, manual } => {
+            with_state_mut_opt(|s| {
+                s.update_phase = UpdateUiPhase::Idle;
+                s.update_is_error = false;
+                s.update_message = format!("已是最新版本 v{current}");
+            });
+            settings::sync_update();
+            if manual {
+                show_update_info_ui(
+                    "已是最新版本",
+                    &format!("当前版本 v{current} 已是最新版本。"),
+                );
+            } else {
+                set_status_ui(&format!("已是最新版本 v{current}"), false);
+            }
+        }
+        UiEvent::UpdateCheckFailed { message, manual } => {
+            with_state_mut_opt(|s| {
+                s.update_phase = UpdateUiPhase::Idle;
+                s.update_is_error = true;
+                s.update_message = message.clone();
+            });
+            settings::sync_update();
+            if manual {
+                show_update_error_ui("检查更新失败", &message);
+            } else {
+                tracing::debug!(error = %message, "silent update check failed");
+            }
+        }
+        UiEvent::UpdateDownloadProgress {
+            version,
+            downloaded,
+            total,
+        } => {
+            let text = format_download_progress(&version, downloaded, total);
+            with_state_mut_opt(|s| {
+                s.update_phase = UpdateUiPhase::Downloading;
+                s.update_is_error = false;
+                s.update_version = Some(version.clone());
+                s.update_message = text.clone();
+            });
+            set_status_ui(&text, false);
+            settings::sync_update();
+        }
+        UiEvent::UpdateReadyToInstall { version, .. } => {
+            with_state_mut_opt(|s| {
+                s.update_phase = UpdateUiPhase::Ready;
+                s.update_is_error = false;
+                s.update_version = Some(version.clone());
+                s.update_message =
+                    format!("v{version} 已下载并通过 SHA-256 校验，重启即可完成更新");
+            });
+            settings::sync_update();
+            show_update_ready_ui(&version);
+        }
+        UiEvent::UpdateDownloadCancelled => {
+            with_state_mut_opt(|s| {
+                s.update_phase = UpdateUiPhase::Idle;
+                s.update_is_error = false;
+                s.update_message = "已取消更新下载".to_string();
+            });
+            set_status_ui("已取消更新下载", false);
+            settings::sync_update();
+        }
+        UiEvent::UpdateInstallFailed { message } => {
+            with_state_mut_opt(|s| {
+                s.update_is_error = true;
+                s.update_message = message.clone();
+            });
+            settings::sync_update();
+            show_update_error_ui("更新安装失败", &message);
+        }
         UiEvent::ShutdownComplete => {
             if let Some(app) = with_state_opt(|s| s.app.clone()) {
                 app.terminate(None);
             }
         }
     }
+}
+
+/// Shorten release notes for the native alert (Markdown is shown as plain text on purpose).
+fn short_notes(notes: &str) -> String {
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        return "该版本未提供更新说明。".to_string();
+    }
+    let mut out: String = trimmed.chars().take(600).collect();
+    if trimmed.chars().count() > 600 {
+        out.push('…');
+    }
+    out
+}
+
+/// Manual "check for updates" entry point. No `RefCell` borrow is live while AppKit runs.
+pub(crate) fn check_for_updates_ui() {
+    with_state_mut_opt(|s| {
+        s.update_phase = UpdateUiPhase::Checking;
+        s.update_is_error = false;
+        s.update_message = "正在检查更新…".to_string();
+    });
+    set_status_ui("正在检查更新…", false);
+    settings::sync_update();
+    send_ui(UiCommand::CheckForUpdates { manual: true });
+}
+
+fn show_update_available_ui(info: &crate::updater::UpdateInfo, manual: bool) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&format!(
+        "发现新版本 v{}",
+        info.version
+    )));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "当前版本 v{} → 新版本 v{}（{}{}）\n\n{}",
+        info.current_version,
+        info.version,
+        if manual {
+            "手动检查"
+        } else {
+            "自动检查"
+        },
+        info.published_at
+            .as_deref()
+            .map(|at| format!(" · 发布于 {at}"))
+            .unwrap_or_default(),
+        short_notes(&info.notes)
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("立即下载更新"));
+    alert.addButtonWithTitle(&NSString::from_str("稍后提醒"));
+    alert.addButtonWithTitle(&NSString::from_str("忽略此版本"));
+    match alert.runModal() {
+        response if response == NSAlertFirstButtonReturn => {
+            send_ui(UiCommand::DownloadUpdate(info.clone()));
+        }
+        response if response == NSAlertThirdButtonReturn => {
+            send_ui(UiCommand::IgnoreUpdateVersion(info.version.clone()));
+        }
+        _ => {}
+    }
+}
+
+fn show_update_ready_ui(version: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&format!("v{version} 已下载并校验完成")));
+    alert.setInformativeText(&NSString::from_str(
+        "新版本已通过 SHA-256 完整性校验，重启应用即可完成更新。",
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("立即重启并更新"));
+    alert.addButtonWithTitle(&NSString::from_str("稍后重启"));
+    if alert.runModal() == NSAlertFirstButtonReturn {
+        send_ui(UiCommand::InstallDownloadedUpdate);
+    }
+}
+
+fn show_update_info_ui(title: &str, text: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    alert.addButtonWithTitle(&NSString::from_str("好"));
+    alert.runModal();
+}
+
+fn show_update_error_ui(title: &str, text: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    alert.addButtonWithTitle(&NSString::from_str("好"));
+    alert.runModal();
 }
 
 fn jump_to_line_ui(line: u32) {
@@ -670,6 +876,11 @@ struct UiState {
     auto_start: bool,
     preferred_port: u16,
     terminating: bool,
+    auto_check_update: bool,
+    update_phase: UpdateUiPhase,
+    update_version: Option<String>,
+    update_message: String,
+    update_is_error: bool,
 }
 
 impl UiState {
@@ -680,6 +891,7 @@ impl UiState {
         bg: Background,
         auto_start: bool,
         preferred_port: u16,
+        auto_check_update: bool,
     ) -> Result<Self> {
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -924,6 +1136,11 @@ impl UiState {
             auto_start,
             preferred_port,
             terminating: false,
+            auto_check_update,
+            update_phase: UpdateUiPhase::Idle,
+            update_version: None,
+            update_message: format!("当前版本：v{}", crate::updater::current_version_string()),
+            update_is_error: false,
         };
         state.apply_mode();
         Ok(state)
@@ -1323,6 +1540,7 @@ fn perform_action(tag: isize, sender: Option<&AnyObject>) {
         35 => move_selected_ui(1),
         40 => open_search_hit_ui(sender),
         50 => initiate_shutdown_ui(),
+        51 => check_for_updates_ui(),
         _ => {}
     }
 }
@@ -1345,6 +1563,7 @@ fn install_menu_bar(mtm: MainThreadMarker, app: &NSApplication, target: &ActionT
         "",
         None,
     );
+    add_tagged_item(mtm, &app_menu, "检查更新…", "", 51, target);
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_menu_item(
         mtm,
@@ -1915,6 +2134,43 @@ pub(crate) fn current_port() -> Option<u16> {
 
 pub(crate) fn auto_start_enabled() -> bool {
     with_state(|s| s.auto_start)
+}
+
+pub(crate) fn auto_check_update_enabled() -> bool {
+    with_state_opt(|s| s.auto_check_update).unwrap_or(false)
+}
+
+pub(crate) fn set_auto_check_update(enabled: bool) {
+    with_state_mut_opt(|s| s.auto_check_update = enabled);
+    send_ui(UiCommand::SetAutoCheckUpdate(enabled));
+}
+
+pub(crate) fn update_phase_now() -> UpdateUiPhase {
+    with_state_opt(|s| s.update_phase).unwrap_or_default()
+}
+
+pub(crate) fn update_status_text() -> String {
+    with_state_opt(|s| s.update_message.clone()).unwrap_or_default()
+}
+
+pub(crate) fn update_status_is_error() -> bool {
+    with_state_opt(|s| s.update_is_error).unwrap_or(false)
+}
+
+pub(crate) fn current_version_label() -> String {
+    format!("当前版本：v{}", crate::updater::current_version_string())
+}
+
+pub(crate) fn cancel_update_download() {
+    send_ui(UiCommand::CancelUpdateDownload);
+}
+
+pub(crate) fn install_downloaded_update() {
+    send_ui(UiCommand::InstallDownloadedUpdate);
+}
+
+pub(crate) fn request_update_check() {
+    check_for_updates_ui();
 }
 
 pub(crate) fn current_mcp_running() -> bool {

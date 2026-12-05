@@ -21,8 +21,8 @@ use yania::auth::store::auth_db_path;
 use yania::bench::{self, BenchOptions};
 use yania::catalog::WikiCatalog;
 use yania::config::{
-    self, EmbedderConfig, LoadedConfig, McpConfig, SearchMode, VectorIndexKind, YaniaConfig,
-    defaults, expand_tilde,
+    self, EmbedderConfig, LoadedConfig, McpConfig, SearchMode, UpdateConfig, VectorIndexKind,
+    YaniaConfig, defaults, expand_tilde,
 };
 use yania::dao::{LocalDao, YaniaDao};
 use yania::embedder::{Embedder, build_embedder};
@@ -269,6 +269,29 @@ fn build_config(
     let chunking = file.chunking.clone().unwrap_or_default();
     let watch = file.watch.clone().unwrap_or_default();
     let index = file.index.clone().unwrap_or_default();
+    let update_file = file.update.clone().unwrap_or_default();
+    let update = UpdateConfig {
+        auto_check: update_file
+            .auto_check
+            .unwrap_or(defaults::UPDATE_AUTO_CHECK),
+        repo: update_file
+            .repo
+            .map(|repo| repo.trim().to_string())
+            .filter(|repo| !repo.is_empty())
+            .unwrap_or_else(|| defaults::UPDATE_REPO.to_string()),
+        check_interval_hours: update_file
+            .check_interval_hours
+            .unwrap_or(defaults::UPDATE_CHECK_INTERVAL_HOURS),
+        ignored_version: update_file
+            .ignored_version
+            .map(|version| version.trim().to_string())
+            .filter(|version| !version.is_empty()),
+        last_checked_at: update_file.last_checked_at.unwrap_or(0),
+        token: update_file
+            .token
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty()),
+    };
 
     let vector_index_kind = match index.vector_index_kind.as_deref() {
         Some(raw) => raw.parse::<VectorIndexKind>()?,
@@ -294,6 +317,7 @@ fn build_config(
             .unwrap_or(defaults::VECTOR_INDEX_MIN_ROWS),
         vector_index_kind,
         mcp,
+        update,
     };
     cfg.validate()?;
     Ok(cfg)
