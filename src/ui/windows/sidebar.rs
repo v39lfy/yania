@@ -294,6 +294,9 @@ unsafe fn show_context_menu(tree: HWND) {
     if !hit.flags.contains(TVHT_ONITEM) || hit.hItem.0 == 0 {
         return;
     }
+    // Select the right-clicked node so every context action (child page, home page, delete,
+    // move) targets it. Suppress the selection notification so this does not also open the page.
+    with_state_mut(|s| s.suppress_selection = true);
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SendMessageW(
             tree,
@@ -302,6 +305,7 @@ unsafe fn show_context_menu(tree: HWND) {
             Some(LPARAM(hit.hItem.0)),
         );
     }
+    with_state_mut(|s| s.suppress_selection = false);
     let menu = with_state(|s| s.context_menu).unwrap_or_default();
     let selected = unsafe {
         TrackPopupMenu(

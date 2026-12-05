@@ -513,7 +513,16 @@ impl AuthService {
         if !tokens.iter().any(|t| t.id == token_id) {
             return Err(YaniaError::NotFound(format!("token id={token_id}")));
         }
-        self.store.revoke_oauth_token(token_id)
+        self.store.revoke_oauth_token(token_id)?;
+        self.consents.notify_bot_tokens_changed(bot_id);
+        Ok(())
+    }
+
+    /// Tell the native layer that a bot's token list changed. Called after token issuance and
+    /// revocation so the management window refreshes immediately, including tokens minted by an
+    /// OAuth client through `/oauth/token` rather than by the GUI.
+    pub(crate) fn notify_bot_tokens_changed(&self, bot_id: i64) {
+        self.consents.notify_bot_tokens_changed(bot_id);
     }
 
     pub fn list_audit(&self, limit: usize, offset: usize) -> Result<Vec<store::AuditLogRow>> {

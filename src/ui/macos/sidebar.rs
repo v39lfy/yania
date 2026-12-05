@@ -144,9 +144,15 @@ fn build_context_menu(mtm: MainThreadMarker, target: &ActionTarget) -> Retained<
 pub fn reload(outline: &NSOutlineView, search_table: &NSTableView) {
     outline.reloadData();
     search_table.reloadData();
-    // Expand all groups by default so Group home pages are discoverable immediately.
-    let roots = with_state(|s| s.roots.clone());
-    for id in roots {
+    // Expand every group so a newly created parent group is visible immediately.
+    let groups = with_state(|s| {
+        s.nodes
+            .values()
+            .filter(|node| node.kind == "group")
+            .map(|node| node.id)
+            .collect::<Vec<_>>()
+    });
+    for id in groups {
         let item = NSNumber::new_i64(id);
         let obj: Retained<AnyObject> = unsafe { Retained::cast_unchecked(item) };
         unsafe { outline.expandItem(Some(&obj)) };

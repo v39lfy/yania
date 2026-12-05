@@ -42,6 +42,99 @@ pub(crate) fn default_mcp_port() -> u16 {
 }
 
 // ---------------------------------------------------------------------------
+// Pure display / path helpers shared by both native frontends
+// ---------------------------------------------------------------------------
+
+/// Strip one trailing Markdown extension (`.md` / `.markdown`, ASCII case-insensitive) for
+/// display. A name that would become empty (e.g. `".md"`) is returned unchanged.
+pub fn display_node_name(name: &str) -> &str {
+    for ext in [".markdown", ".md"] {
+        if name.len() > ext.len() && name.is_char_boundary(name.len() - ext.len()) {
+            let (stem, suffix) = name.split_at(name.len() - ext.len());
+            if suffix.eq_ignore_ascii_case(ext) {
+                return stem;
+            }
+        }
+    }
+    name
+}
+
+/// Directory in which a child page created from `node_path` belongs.
+///
+/// Groups use their own directory; files use the file stem, so adding a child to
+/// `public/welcome.md` creates `public/welcome/<name>.md` (a sibling of the page as a group)
+/// instead of dropping the new page next to the file.
+pub fn child_page_dir(kind: &str, node_path: &str) -> String {
+    let trimmed = node_path.trim_matches('/');
+    if kind == "group" {
+        return trimmed.to_string();
+    }
+    for ext in [".markdown", ".md"] {
+        if trimmed.len() > ext.len() && trimmed.is_char_boundary(trimmed.len() - ext.len()) {
+            let (stem, suffix) = trimmed.split_at(trimmed.len() - ext.len());
+            if suffix.eq_ignore_ascii_case(ext) {
+                return stem.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Same-named home page for a group directory: `design` → `design.md`, `a/design` → `a/design.md`.
+pub fn group_home_page_path(group_dir: &str) -> String {
+    format!("{}.md", group_dir.trim_matches('/'))
+}
+
+/// Current Unix time in seconds.
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Format a Unix **seconds** timestamp as `YYYY-MM-DD HH:MM` (UTC). `<= 0` renders as `—`.
+pub fn format_unix_secs(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".to_string();
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    // Civil-from-days conversion (Howard Hinnant), UTC.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
+/// Format a Unix **milliseconds** timestamp (e.g. `bot_secret_keys.created_at`).
+pub fn format_unix_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return "—".to_string();
+    }
+    format_unix_secs(ms.div_euclid(1_000))
+}
+
+/// Display label for an OAuth token's client column: `Name (short-client-id)` when the client
+/// registration carries a name, otherwise the raw client id.
+pub fn oauth_client_label(client_name: Option<&str>, client_id: &str) -> String {
+    let short: String = client_id.chars().take(8).collect();
+    match client_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name} ({short})"),
+        None => client_id.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared data transfer objects
 // ---------------------------------------------------------------------------
 
@@ -67,6 +160,8 @@ pub struct SecretKeyInfo {
 pub struct OauthTokenInfo {
     pub id: i64,
     pub client_id: String,
+    /// Human-readable OAuth client name from `oauth_clients`, when the registration is known.
+    pub client_name: Option<String>,
     pub access_expires_at: i64,
     pub refresh_expires_at: Option<i64>,
     pub revoked: bool,
@@ -389,5 +484,63 @@ mod platform {
             "the native desktop UI is implemented for macOS (AppKit) and Windows (Win32) only"
                 .into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_node_name_strips_markdown_suffix() {
+        assert_eq!(display_node_name("welcome.md"), "welcome");
+        assert_eq!(display_node_name("README.MARKDOWN"), "README");
+        assert_eq!(display_node_name("notes/today.MD"), "notes/today");
+        assert_eq!(display_node_name("plain"), "plain");
+        assert_eq!(display_node_name(".md"), ".md");
+        assert_eq!(display_node_name("x.markdown.bak"), "x.markdown.bak");
+    }
+
+    #[test]
+    fn child_page_dir_uses_group_or_file_stem() {
+        assert_eq!(child_page_dir("group", "design"), "design");
+        assert_eq!(child_page_dir("group", "/a/design/"), "a/design");
+        assert_eq!(
+            child_page_dir("file", "public/welcome.md"),
+            "public/welcome"
+        );
+        assert_eq!(child_page_dir("file", "guide.MARKDOWN"), "guide");
+        assert_eq!(child_page_dir("file", ".md"), ".md");
+    }
+
+    #[test]
+    fn group_home_page_path_trims_slashes() {
+        assert_eq!(group_home_page_path("design"), "design.md");
+        assert_eq!(group_home_page_path("a/design"), "a/design.md");
+        assert_eq!(group_home_page_path("/a/design/"), "a/design.md");
+    }
+
+    #[test]
+    fn unix_time_formatting_respects_unit() {
+        assert_eq!(format_unix_secs(0), "—");
+        assert_eq!(format_unix_secs(1_700_000_000), "2023-11-14 22:13");
+        // The same instant expressed in milliseconds must format identically.
+        assert_eq!(
+            format_unix_ms(1_700_000_000_000),
+            format_unix_secs(1_700_000_000)
+        );
+        assert_eq!(format_unix_ms(1_700_000_000), "1970-01-20 16:13");
+    }
+
+    #[test]
+    fn oauth_client_label_prefers_registered_name() {
+        assert_eq!(
+            oauth_client_label(Some("Cursor"), "abcdef0123456789"),
+            "Cursor (abcdef01)"
+        );
+        assert_eq!(
+            oauth_client_label(None, "abcdef0123456789"),
+            "abcdef0123456789"
+        );
     }
 }

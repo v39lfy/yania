@@ -399,6 +399,9 @@ impl AuthService {
             access_expiry,
             Some(refresh_expiry),
         )?;
+        // A token may be minted by an external OAuth client through `/oauth/token`; wake the
+        // native management window so its list is never stale.
+        self.notify_bot_tokens_changed(bot_id);
         Ok(TokenResponse {
             access_token: access,
             token_type: "Bearer",
@@ -487,10 +490,16 @@ impl AuthService {
     pub fn oauth_revoke(&self, token: &str) -> Result<()> {
         let hash = sha256(token.as_bytes());
         if let Some(row) = self.store().find_oauth_access(&hash)? {
-            return self.store().revoke_oauth_family(&row.family_id);
+            let bot_id = row.bot_id;
+            self.store().revoke_oauth_family(&row.family_id)?;
+            self.notify_bot_tokens_changed(bot_id);
+            return Ok(());
         }
         if let Some(row) = self.store().find_oauth_refresh(&hash)? {
-            return self.store().revoke_oauth_family(&row.family_id);
+            let bot_id = row.bot_id;
+            self.store().revoke_oauth_family(&row.family_id)?;
+            self.notify_bot_tokens_changed(bot_id);
+            return Ok(());
         }
         // Unknown tokens are treated as already revoked (RFC 7009 §2.2).
         Ok(())

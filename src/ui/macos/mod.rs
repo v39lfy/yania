@@ -23,11 +23,14 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSApplicationTerminateReply, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSButton, NSColor, NSControl, NSFont, NSMenu, NSMenuItem, NSModalResponse,
-    NSModalResponseOK, NSOpenPanel, NSSearchField, NSSegmentedControl, NSSplitView, NSTextDelegate,
-    NSTextField, NSTextViewDelegate, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSRectFill, NSSearchField, NSSegmentedControl, NSSplitView, NSSplitViewDelegate,
+    NSTextDelegate, NSTextField, NSTextViewDelegate, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{MainThreadMarker, NSOperationQueue};
-use objc2_foundation::{NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSInteger, NSNotification, NSNumber, NSOperationQueue, NSPoint, NSRect,
+    NSSize, NSString,
+};
 
 use crate::catalog::CatalogTreeNode;
 use crate::config::YaniaConfig;
@@ -36,7 +39,10 @@ use crate::indexer::worker::IndexerStatus;
 use crate::store::repo::SearchHit;
 
 use super::Background;
-use super::{EventQueue, McpRuntimeStatus, UiBotChoice, UiCommand, UiEvent, UiNotifier};
+use super::{
+    EventQueue, McpRuntimeStatus, UiBotChoice, UiCommand, UiEvent, UiNotifier, child_page_dir,
+    display_node_name, group_home_page_path,
+};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -258,21 +264,99 @@ fn apply_mode_ui() {
     else {
         return;
     };
-    let (edit_visible, preview_visible) = match mode {
-        ViewMode::Edit => (true, false),
-        ViewMode::Split => (true, true),
-        ViewMode::Preview => (false, true),
-    };
-    editor_scroll.setHidden(!edit_visible);
-    preview_scroll.setHidden(!preview_visible);
+    let had_both = content_split.arrangedSubviews().count() >= 2;
+    match mode {
+        ViewMode::Edit => arrange_single(&content_split, &editor_scroll, &preview_scroll),
+        ViewMode::Preview => arrange_single(&content_split, &preview_scroll, &editor_scroll),
+        ViewMode::Split => {
+            arrange_both(&content_split, &editor_scroll, &preview_scroll);
+        }
+    }
     mode_control.setSelectedSegment(match mode {
         ViewMode::Edit => 0,
         ViewMode::Split => 1,
         ViewMode::Preview => 2,
     });
     content_split.adjustSubviews();
-    if preview_visible {
+    if mode == ViewMode::Split && !had_both {
+        let ratio = with_state_opt(|s| s.divider_ratio).unwrap_or(0.5);
+        let available = content_split.bounds().size.width - content_split.dividerThickness();
+        if available > 1.0 {
+            content_split.setPosition_ofDividerAtIndex(available * ratio, 0);
+        }
+    }
+    if mode != ViewMode::Edit {
         refresh_preview_ui();
+    }
+}
+
+/// Remove one editor/preview pane from the split view entirely, so a single-pane mode has exactly
+/// one arranged subview and AppKit therefore draws no divider at all.
+fn arrange_single(split: &NSSplitView, keep: &NSView, other: &NSView) {
+    detach_split_view(split, other);
+    if !split_contains(split, keep) {
+        split.addArrangedSubview(keep);
+    }
+    keep.setHidden(false);
+}
+
+/// Ensure the split view has exactly the editor followed by the preview. Returns whether both were
+/// present before this call (used to decide whether a saved divider ratio must be restored).
+fn arrange_both(split: &NSSplitView, editor: &NSView, preview: &NSView) {
+    let has_editor = split_contains(split, editor);
+    let has_preview = split_contains(split, preview);
+    let correct_order = has_editor && has_preview && {
+        let views = split.arrangedSubviews();
+        std::ptr::eq(
+            views.objectAtIndex(0).as_ref() as *const NSView,
+            editor as *const NSView,
+        )
+    };
+    if !correct_order {
+        detach_split_view(split, editor);
+        detach_split_view(split, preview);
+        split.addArrangedSubview(editor);
+        split.addArrangedSubview(preview);
+    }
+    editor.setHidden(false);
+    preview.setHidden(false);
+}
+
+fn split_contains(split: &NSSplitView, view: &NSView) -> bool {
+    split
+        .arrangedSubviews()
+        .iter()
+        .any(|candidate| std::ptr::eq(candidate.as_ref(), view))
+}
+
+fn detach_split_view(split: &NSSplitView, view: &NSView) {
+    if split_contains(split, view) {
+        split.removeArrangedSubview(view);
+    }
+    view.removeFromSuperview();
+}
+
+/// Compute and remember the current editor/preview ratio while the split view still has both
+/// panes. Called *before* the mode changes away from Split.
+fn remember_divider_ratio_ui() {
+    let Some((split, editor)) =
+        with_state_opt(|s| (s.content_split.clone(), s.editor_scroll.clone()))
+    else {
+        return;
+    };
+    let views = split.arrangedSubviews();
+    if views.count() < 2 {
+        return;
+    }
+    let first = views.objectAtIndex(0);
+    let editor_view: &NSView = &editor;
+    if !std::ptr::eq(first.as_ref(), editor_view) {
+        return;
+    }
+    let available = split.bounds().size.width - split.dividerThickness();
+    if available > 1.0 {
+        let ratio = (first.frame().size.width / available).clamp(0.05, 0.95);
+        with_state_mut_opt(|s| s.divider_ratio = ratio);
     }
 }
 
@@ -546,6 +630,8 @@ struct UiState {
 
     main_split: Retained<NSSplitView>,
     content_split: Retained<NSSplitView>,
+    split_delegate: Retained<SplitDelegate>,
+    divider_ratio: f64,
     sidebar_container: Retained<NSView>,
     outline: Retained<objc2_app_kit::NSOutlineView>,
     outline_scroll: Retained<objc2_app_kit::NSScrollView>,
@@ -639,7 +725,8 @@ impl UiState {
         status_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         content.addSubview(&status_label);
 
-        let main_split = NSSplitView::new(mtm);
+        let main_split =
+            unsafe { Retained::cast_unchecked::<NSSplitView>(YaniaSplitView::new(mtm)) };
         main_split.setVertical(true);
         main_split.setDividerStyle(objc2_app_kit::NSSplitViewDividerStyle::Thin);
         main_split.setFrame(NSRect::new(
@@ -679,7 +766,8 @@ impl UiState {
         sidebar_container.addSubview(&sidebar.outline_scroll);
         sidebar_container.addSubview(&sidebar.search_scroll);
 
-        let content_split = NSSplitView::new(mtm);
+        let content_split =
+            unsafe { Retained::cast_unchecked::<NSSplitView>(YaniaSplitView::new(mtm)) };
         content_split.setVertical(true);
         content_split.setDividerStyle(objc2_app_kit::NSSplitViewDividerStyle::Thin);
         main_split.addArrangedSubview(&content_split);
@@ -693,28 +781,28 @@ impl UiState {
             ProtocolObject::from_ref(&*editor_delegate);
         editor.editor.setDelegate(Some(delegate_ref));
 
+        let split_delegate = SplitDelegate::new(mtm);
+        let split_ref: &ProtocolObject<dyn NSSplitViewDelegate> =
+            ProtocolObject::from_ref(&*split_delegate);
+        main_split.setDelegate(Some(split_ref));
+        content_split.setDelegate(Some(split_ref));
+
         main_split.adjustSubviews();
         main_split.setPosition_ofDividerAtIndex(250.0, 0);
         content_split.adjustSubviews();
         content_split.setPosition_ofDividerAtIndex((size.width - 250.0) / 2.0, 0);
 
-        // Toolbar controls.
-        let open = toolbar_button(mtm, "打开", 1, &target);
-        open.setFrame(NSRect::new(
-            NSPoint::new(10.0, 8.0),
-            NSSize::new(48.0, 28.0),
-        ));
-        toolbar.addSubview(&open);
+        // Toolbar controls. The knowledge-base root is switched only from the settings window.
         let new = toolbar_button(mtm, "新建", 4, &target);
         new.setFrame(NSRect::new(
-            NSPoint::new(64.0, 8.0),
+            NSPoint::new(10.0, 8.0),
             NSSize::new(48.0, 28.0),
         ));
         toolbar.addSubview(&new);
 
         let search_field = NSSearchField::new(mtm);
         search_field.setFrame(NSRect::new(
-            NSPoint::new(118.0, 8.0),
+            NSPoint::new(64.0, 8.0),
             NSSize::new(180.0, 28.0),
         ));
         search_field.setPlaceholderString(Some(&NSString::from_str("搜索知识库…")));
@@ -729,7 +817,7 @@ impl UiState {
 
         let mode_control = NSSegmentedControl::new(mtm);
         mode_control.setFrame(NSRect::new(
-            NSPoint::new(304.0, 8.0),
+            NSPoint::new(250.0, 8.0),
             NSSize::new(150.0, 28.0),
         ));
         mode_control.setSegmentCount(3);
@@ -747,7 +835,7 @@ impl UiState {
 
         let save_button = toolbar_button(mtm, "保存", 5, &target);
         save_button.setFrame(NSRect::new(
-            NSPoint::new(460.0, 8.0),
+            NSPoint::new(406.0, 8.0),
             NSSize::new(48.0, 28.0),
         ));
         save_button.setEnabled(false);
@@ -755,7 +843,7 @@ impl UiState {
 
         let mcp_button = toolbar_button(mtm, "MCP 已停止", 7, &target);
         mcp_button.setFrame(NSRect::new(
-            NSPoint::new(514.0, 8.0),
+            NSPoint::new(460.0, 8.0),
             NSSize::new(150.0, 28.0),
         ));
         mcp_button.setToolTip(Some(&NSString::from_str("查看 MCP 状态并管理 Bot 与授权")));
@@ -763,14 +851,14 @@ impl UiState {
 
         let bots = toolbar_button(mtm, "Bot & MCP", 7, &target);
         bots.setFrame(NSRect::new(
-            NSPoint::new(670.0, 8.0),
+            NSPoint::new(616.0, 8.0),
             NSSize::new(84.0, 28.0),
         ));
         toolbar.addSubview(&bots);
 
         let settings_button = toolbar_button(mtm, "设置", 2, &target);
         settings_button.setFrame(NSRect::new(
-            NSPoint::new(760.0, 8.0),
+            NSPoint::new(706.0, 8.0),
             NSSize::new(48.0, 28.0),
         ));
         toolbar.addSubview(&settings_button);
@@ -800,6 +888,8 @@ impl UiState {
             editor_delegate,
             main_split,
             content_split,
+            split_delegate,
+            divider_ratio: 0.5,
             sidebar_container,
             outline: sidebar.outline,
             outline_scroll: sidebar.outline_scroll,
@@ -849,14 +939,7 @@ impl UiState {
 
     fn outline_label(&self, id: i64) -> String {
         match self.nodes.get(&id) {
-            Some(node) if node.kind == "group" => {
-                if node.index_id.is_some() {
-                    format!("▸ {}  ·  首页", node.name)
-                } else {
-                    format!("▸ {}", node.name)
-                }
-            }
-            Some(node) => node.name.clone(),
+            Some(node) => display_node_name(&node.name).to_string(),
             None => String::new(),
         }
     }
@@ -993,36 +1076,20 @@ pub(super) fn send_ui(command: UiCommand) {
     }
 }
 
-fn selected_node_ui() -> Option<i64> {
+/// Node targeted by a context-menu action: the row actually right-clicked when AppKit reports it,
+/// otherwise the current selection.
+fn context_node_ui() -> Option<i64> {
     let Some(outline) = with_state_opt(|s| s.outline.clone()) else {
         return None;
     };
-    let row = outline.selectedRow();
+    let row = outline.clickedRow();
+    let row = if row >= 0 { row } else { outline.selectedRow() };
     if row < 0 {
         return None;
     }
     outline
         .itemAtRow(row)
         .and_then(|obj| obj.downcast_ref::<NSNumber>().map(|number| number.as_i64()))
-}
-
-fn choose_root_ui() {
-    let Some(window) = with_state_opt(|s| s.window.clone()) else {
-        return;
-    };
-    let mtm = MainThreadMarker::from(&*window);
-    let panel = NSOpenPanel::openPanel(mtm);
-    panel.setCanChooseDirectories(true);
-    panel.setCanChooseFiles(false);
-    panel.setAllowsMultipleSelection(false);
-    panel.setMessage(Some(&NSString::from_str("选择知识库目录")));
-    if panel.runModal() == NSModalResponseOK {
-        if let Some(url) = panel.URLs().iter().next() {
-            if let Some(path) = url.path() {
-                send_ui(UiCommand::OpenWorkspace(PathBuf::from(path.to_string())));
-            }
-        }
-    }
 }
 
 fn prompt_new_root_page_ui() {
@@ -1046,29 +1113,18 @@ fn prompt_new_root_page_ui() {
 }
 
 fn prompt_new_child_page_ui() {
-    let selected = selected_node_ui();
-    let (dir, suggestion) = with_state_opt(|s| match selected.and_then(|id| s.nodes.get(&id)) {
-        Some(node) if node.kind == "group" => (
-            node.path.clone().unwrap_or_default(),
-            "child.md".to_string(),
-        ),
-        Some(node) => {
-            let parent = node
-                .path
-                .as_deref()
-                .and_then(|p| p.rsplit_once('/'))
-                .map(|(dir, _)| dir.to_string())
-                .unwrap_or_default();
-            (parent, "child.md".to_string())
-        }
-        None => (String::new(), "untitled.md".to_string()),
+    let selected = context_node_ui();
+    let dir = with_state_opt(|s| match selected.and_then(|id| s.nodes.get(&id)) {
+        Some(node) => child_page_dir(node.kind, node.path.as_deref().unwrap_or(&node.name)),
+        None => String::new(),
     })
-    .unwrap_or_else(|| (String::new(), "untitled.md".to_string()));
+    .unwrap_or_default();
     let Some(window) = with_state_opt(|s| s.window.clone()) else {
         return;
     };
     let mtm = MainThreadMarker::from(&*window);
-    let Some(name) = prompt_text(mtm, "添加子页面", "文件名", &suggestion) else {
+    let Some(name) = prompt_text(mtm, "添加子页面", "页面名称（自动补 .md）", "child")
+    else {
         return;
     };
     let name = normalize_md_path(&name);
@@ -1081,7 +1137,7 @@ fn prompt_new_child_page_ui() {
 }
 
 fn prompt_same_name_home_ui() {
-    let Some(id) = selected_node_ui() else {
+    let Some(id) = context_node_ui() else {
         set_status_ui("请先选择一个目录", true);
         return;
     };
@@ -1103,14 +1159,13 @@ fn prompt_same_name_home_ui() {
     let Some(dir) = node.path else {
         return;
     };
-    let leaf = dir.rsplit('/').next().unwrap_or(&dir);
     send_ui(UiCommand::CreatePage {
-        rel_path: format!("{dir}/{leaf}.md"),
+        rel_path: group_home_page_path(&dir),
     });
 }
 
 fn delete_selected_ui() {
-    let Some(id) = selected_node_ui() else {
+    let Some(id) = context_node_ui() else {
         return;
     };
     let Some(node) = with_state_opt(|s| s.nodes.get(&id).cloned()).flatten() else {
@@ -1145,7 +1200,7 @@ fn delete_selected_ui() {
 }
 
 fn move_selected_ui(delta: i64) {
-    let Some(id) = selected_node_ui() else {
+    let Some(id) = context_node_ui() else {
         return;
     };
     let Some((parent, siblings)) = with_state_opt(|s| {
@@ -1202,6 +1257,10 @@ fn mode_changed_ui() {
         2 => ViewMode::Preview,
         _ => ViewMode::Split,
     };
+    let previous = with_state_opt(|s| s.mode).unwrap_or(ViewMode::Split);
+    if previous == ViewMode::Split && mode != ViewMode::Split {
+        remember_divider_ratio_ui();
+    }
     with_state_mut_opt(|s| s.mode = mode);
     apply_mode_ui();
 }
@@ -1249,7 +1308,6 @@ fn set_auto_start_ui(auto_start: bool) {
 
 fn perform_action(tag: isize, sender: Option<&AnyObject>) {
     match tag {
-        1 => choose_root_ui(),
         2 => settings::show(),
         4 => prompt_new_root_page_ui(),
         5 => save_current_ui(),
@@ -1325,7 +1383,6 @@ fn install_menu_bar(mtm: MainThreadMarker, app: &NSApplication, target: &ActionT
     // File menu.
     let file_item = NSMenuItem::new(mtm);
     let file_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("文件"));
-    add_tagged_item(mtm, &file_menu, "打开目录…", "o", 1, target);
     add_tagged_item(mtm, &file_menu, "新建页面…", "n", 4, target);
     add_tagged_item(mtm, &file_menu, "保存", "s", 5, target);
     file_item.setSubmenu(Some(&file_menu));
@@ -1651,6 +1708,160 @@ define_class!(
 );
 
 impl EditorDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(EmptyIvars);
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split view: a wider grab area with a hairline divider drawn inside it
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super = NSSplitView)]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = EmptyIvars]
+    #[name = "YaniaSplitView"]
+    struct YaniaSplitView;
+
+    unsafe impl NSObjectProtocol for YaniaSplitView {}
+
+    impl YaniaSplitView {
+        /// A 6pt divider gives the mouse a comfortable target while the visible line stays 1pt.
+        #[unsafe(method(dividerThickness))]
+        fn divider_thickness(&self) -> f64 {
+            6.0
+        }
+
+        #[unsafe(method(drawDividerInRect:))]
+        fn draw_divider_in_rect(&self, rect: NSRect) {
+            let line = if self.isVertical() {
+                NSRect::new(
+                    NSPoint::new(rect.origin.x + (rect.size.width - 1.0) / 2.0, rect.origin.y),
+                    NSSize::new(1.0, rect.size.height),
+                )
+            } else {
+                NSRect::new(
+                    NSPoint::new(rect.origin.x, rect.origin.y + (rect.size.height - 1.0) / 2.0),
+                    NSSize::new(rect.size.width, 1.0),
+                )
+            };
+            NSColor::separatorColor().setFill();
+            NSRectFill(line);
+        }
+    }
+);
+
+impl YaniaSplitView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(EmptyIvars);
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+define_class!(
+    #[unsafe(super = objc2_foundation::NSObject)]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = EmptyIvars]
+    #[name = "YaniaSplitDelegate"]
+    struct SplitDelegate;
+
+    unsafe impl NSObjectProtocol for SplitDelegate {}
+
+    unsafe impl NSSplitViewDelegate for SplitDelegate {
+        #[unsafe(method(splitView:canCollapseSubview:))]
+        fn split_view_can_collapse(&self, _split: &NSSplitView, _subview: &NSView) -> bool {
+            false
+        }
+
+        #[unsafe(method(splitView:constrainMinCoordinate:ofSubviewAt:))]
+        fn split_view_constrain_min(
+            &self,
+            _split: &NSSplitView,
+            proposed: f64,
+            _divider: NSInteger,
+        ) -> f64 {
+            180.0_f64.max(proposed)
+        }
+
+        #[unsafe(method(splitView:constrainMaxCoordinate:ofSubviewAt:))]
+        fn split_view_constrain_max(
+            &self,
+            split: &NSSplitView,
+            proposed: f64,
+            _divider: NSInteger,
+        ) -> f64 {
+            let total = split.bounds().size.width;
+            // Main sidebar may not exceed half the window; editor/preview each keep >= 180pt.
+            let is_main = with_state_opt(|s| {
+                std::ptr::eq(
+                    &*s.main_split as *const NSSplitView,
+                    split as *const NSSplitView,
+                )
+            })
+            .unwrap_or(false);
+            let limit = if is_main {
+                (total * 0.5).max(180.0)
+            } else {
+                (total - 180.0 - split.dividerThickness()).max(180.0)
+            };
+            proposed.min(limit)
+        }
+
+        #[unsafe(method(splitView:effectiveRect:forDrawnRect:ofDividerAtIndex:))]
+        fn split_view_effective_rect(
+            &self,
+            split: &NSSplitView,
+            proposed: NSRect,
+            drawn: NSRect,
+            _divider: NSInteger,
+        ) -> NSRect {
+            let mut rect = proposed;
+            if split.isVertical() {
+                if rect.size.width < 12.0 {
+                    rect.origin.x -= (12.0 - rect.size.width) / 2.0;
+                    rect.size.width = 12.0;
+                }
+            } else if rect.size.height < 12.0 {
+                rect.origin.y -= (12.0 - rect.size.height) / 2.0;
+                rect.size.height = 12.0;
+            }
+            let _ = drawn;
+            rect
+        }
+
+        #[unsafe(method(splitViewDidResizeSubviews:))]
+        fn split_view_did_resize(&self, _notification: &NSNotification) {
+            // Record the editor/preview ratio only while both panes are live, and only through a
+            // short borrow; divider dragging can re-enter layout repeatedly.
+            let Some((split, editor, mode)) =
+                with_state_opt(|s| (s.content_split.clone(), s.editor_scroll.clone(), s.mode))
+            else {
+                return;
+            };
+            if mode != ViewMode::Split {
+                return;
+            }
+            let views = split.arrangedSubviews();
+            if views.count() < 2 {
+                return;
+            }
+            let first = views.objectAtIndex(0);
+            let editor_view: &NSView = &editor;
+            if !std::ptr::eq(first.as_ref(), editor_view) {
+                return;
+            }
+            let available = split.bounds().size.width - split.dividerThickness();
+            if available > 1.0 {
+                let ratio = (first.frame().size.width / available).clamp(0.05, 0.95);
+                with_state_mut_opt(|s| s.divider_ratio = ratio);
+            }
+        }
+    }
+);
+
+impl SplitDelegate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(EmptyIvars);
         unsafe { msg_send![super(this), init] }

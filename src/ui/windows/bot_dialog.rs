@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::auth::policy::{AclRule, Effect, ScopeType};
 use crate::ui::{
     BotDetail, BotInfo, McpRuntimeStatus, OauthTokenInfo, SecretKeyInfo, UiCommand, UiEvent,
+    format_unix_ms, format_unix_secs, now_unix_secs, oauth_client_label,
 };
 
 use super::util;
@@ -49,10 +50,17 @@ const ID_CREATE_KEY: u16 = 42;
 const ID_REVOKE_KEY: u16 = 43;
 const ID_TOKENS: u16 = 50;
 const ID_REVOKE_TOKEN: u16 = 51;
+const ID_REFRESH_TOKENS: u16 = 52;
 const ID_MCP_STATUS: u16 = 60;
 const ID_ADDRESS: u16 = 61;
 const ID_COUNTS: u16 = 62;
 const ID_ACL_STATUS: u16 = 63;
+const ID_TOKEN_STATUS: u16 = 64;
+const ID_KEY_STATUS: u16 = 65;
+const ID_TOKEN_TITLE: u16 = 70;
+const ID_TOKEN_HINT: u16 = 71;
+const ID_KEY_TITLE: u16 = 72;
+const ID_KEY_HINT: u16 = 73;
 
 struct AclControls {
     list: HWND,
@@ -72,11 +80,18 @@ struct KeyControls {
     name: HWND,
     create: HWND,
     revoke: HWND,
+    status: HWND,
+    title: HWND,
+    hint: HWND,
 }
 
 struct TokenControls {
     list: HWND,
     revoke: HWND,
+    refresh: HWND,
+    status: HWND,
+    title: HWND,
+    hint: HWND,
 }
 
 struct BotState {
@@ -183,9 +198,8 @@ unsafe fn create() {
     let delete_bot = unsafe { util::button(hwnd, "删除", ID_DELETE_BOT, font) };
     let tabs = unsafe { util::tab_control(hwnd, ID_TABS, font) };
     unsafe {
-        util::add_tab(tabs, 0, "ACL 规则");
-        util::add_tab(tabs, 1, "密钥");
-        util::add_tab(tabs, 2, "OAuth 令牌");
+        util::add_tab(tabs, 0, "目录权限 (ACL)");
+        util::add_tab(tabs, 1, "授权管理");
     }
 
     let rules = unsafe { util::list_view(tabs, ID_RULES, font) };
@@ -225,22 +239,45 @@ unsafe fn create() {
     let acl_status =
         unsafe { util::static_text(tabs, "选择左侧 Bot 以编辑 ACL", ID_ACL_STATUS, font) };
 
-    let keys = unsafe { util::list_view(tabs, ID_KEYS, font) };
-    unsafe {
-        util::set_list_columns(keys, &[("名称", 180), ("前缀", 160), ("状态", 100)]);
-    }
-    let key_name = unsafe { util::edit(tabs, "", ID_KEY_NAME, font, false) };
-    let create_key = unsafe { util::button(tabs, "生成密钥", ID_CREATE_KEY, font) };
-    let revoke_key = unsafe { util::button(tabs, "吊销所选", ID_REVOKE_KEY, font) };
-
+    // Authorization manager: OAuth tokens above, static keys below.
+    let token_title =
+        unsafe { util::static_text(tabs, "OAuth 2.1 授权令牌", ID_TOKEN_TITLE, font) };
+    let token_hint = unsafe {
+        util::static_text(
+            tabs,
+            "第三方 MCP 客户端接入上方地址后自动弹窗授权",
+            ID_TOKEN_HINT,
+            font,
+        )
+    };
     let tokens = unsafe { util::list_view(tabs, ID_TOKENS, font) };
     unsafe {
         util::set_list_columns(
             tokens,
-            &[("客户端", 220), ("访问令牌到期", 180), ("状态", 100)],
+            &[("客户端", 260), ("过期时间 (UTC)", 200), ("状态", 160)],
         );
     }
-    let revoke_token = unsafe { util::button(tabs, "吊销所选令牌", ID_REVOKE_TOKEN, font) };
+    let revoke_token = unsafe { util::button(tabs, "撤销选中令牌", ID_REVOKE_TOKEN, font) };
+    let refresh_tokens = unsafe { util::button(tabs, "刷新", ID_REFRESH_TOKENS, font) };
+    let token_status = unsafe { util::static_text(tabs, "", ID_TOKEN_STATUS, font) };
+
+    let key_title = unsafe { util::static_text(tabs, "静态密钥 (SK)", ID_KEY_TITLE, font) };
+    let key_hint = unsafe {
+        util::static_text(
+            tabs,
+            "用于不支持 OAuth 的脚本或客户端，以 Bearer Token 方式访问",
+            ID_KEY_HINT,
+            font,
+        )
+    };
+    let keys = unsafe { util::list_view(tabs, ID_KEYS, font) };
+    unsafe {
+        util::set_list_columns(keys, &[("名称", 200), ("前缀", 170), ("状态", 240)]);
+    }
+    let key_name = unsafe { util::edit(tabs, "", ID_KEY_NAME, font, false) };
+    let create_key = unsafe { util::button(tabs, "生成密钥", ID_CREATE_KEY, font) };
+    let revoke_key = unsafe { util::button(tabs, "撤销选中密钥", ID_REVOKE_KEY, font) };
+    let key_status = unsafe { util::static_text(tabs, "", ID_KEY_STATUS, font) };
 
     let state = BotState {
         hwnd,
@@ -275,10 +312,17 @@ unsafe fn create() {
             name: key_name,
             create: create_key,
             revoke: revoke_key,
+            status: key_status,
+            title: key_title,
+            hint: key_hint,
         },
         tokens: TokenControls {
             list: tokens,
             revoke: revoke_token,
+            refresh: refresh_tokens,
+            status: token_status,
+            title: token_title,
+            hint: token_hint,
         },
         detail: None,
         selected_bot: None,
@@ -363,12 +407,19 @@ fn layout() {
         acl_remove,
         acl_save,
         acl_status,
+        token_title,
+        token_hint,
+        tokens_list,
+        tokens_revoke,
+        tokens_refresh,
+        token_status,
+        key_title,
+        key_hint,
         keys_list,
         keys_name,
         keys_create,
         keys_revoke,
-        tokens_list,
-        tokens_revoke,
+        key_status,
     )) = with_bot(|state| {
         (
             state.dpi,
@@ -394,12 +445,19 @@ fn layout() {
             state.acl.remove,
             state.acl.save,
             state.acl.status,
+            state.tokens.title,
+            state.tokens.hint,
+            state.tokens.list,
+            state.tokens.revoke,
+            state.tokens.refresh,
+            state.tokens.status,
+            state.keys.title,
+            state.keys.hint,
             state.keys.list,
             state.keys.name,
             state.keys.create,
             state.keys.revoke,
-            state.tokens.list,
-            state.tokens.revoke,
+            state.keys.status,
         )
     })
     else {
@@ -428,6 +486,7 @@ fn layout() {
     let x = page.left + s(12);
     let y = page.top + s(12);
     unsafe {
+        // ACL page.
         util::move_child(acl_list, x, y, page_width - s(24), page_height - s(190));
         util::move_child(acl_effect, x, y + page_height - s(176), s(100), s(200));
         util::move_child(
@@ -474,29 +533,48 @@ fn layout() {
             page_width - s(24),
             s(24),
         );
-        util::move_child(keys_list, x, y, page_width - s(24), page_height - s(100));
-        util::move_child(keys_name, x, y + page_height - s(84), s(240), s(28));
+
+        // Authorization page: OAuth tokens on top, static keys below.
+        util::move_child(token_title, x, y + s(4), page_width - s(24), s(22));
+        util::move_child(token_hint, x, y + s(26), page_width - s(24), s(18));
+        let token_list_y = y + s(50);
+        let token_list_h = (page_height * 36 / 100).max(s(110));
         util::move_child(
-            keys_create,
-            x + s(252),
-            y + page_height - s(84),
-            s(100),
-            s(30),
+            tokens_list,
+            x,
+            token_list_y,
+            page_width - s(24),
+            token_list_h,
         );
+        let token_btn_y = token_list_y + token_list_h + s(6);
+        util::move_child(tokens_revoke, x, token_btn_y, s(130), s(30));
+        util::move_child(tokens_refresh, x + s(140), token_btn_y, s(72), s(30));
         util::move_child(
-            keys_revoke,
-            x + s(362),
-            y + page_height - s(84),
-            s(110),
-            s(30),
+            token_status,
+            x + s(224),
+            token_btn_y + s(5),
+            page_width - s(248),
+            s(22),
         );
-        util::move_child(tokens_list, x, y, page_width - s(24), page_height - s(80));
-        util::move_child(tokens_revoke, x, y + page_height - s(64), s(140), s(30));
+
+        let key_title_y = token_btn_y + s(40);
+        util::move_child(key_title, x, key_title_y, page_width - s(24), s(22));
+        let key_hint_y = key_title_y + s(20);
+        util::move_child(key_hint, x, key_hint_y, page_width - s(24), s(18));
+        let key_list_y = key_hint_y + s(24);
+        let key_name_y = y + page_height - s(84);
+        let key_status_y = y + page_height - s(24);
+        let key_list_h = (key_name_y - s(10) - key_list_y).max(s(50));
+        util::move_child(keys_list, x, key_list_y, page_width - s(24), key_list_h);
+        util::move_child(keys_name, x, key_name_y, s(240), s(28));
+        util::move_child(keys_create, x + s(252), key_name_y, s(100), s(30));
+        util::move_child(keys_revoke, x + s(362), key_name_y, s(130), s(30));
+        util::move_child(key_status, x, key_status_y, page_width - s(24), s(22));
     }
 }
 
 fn show_tab(index: i32) {
-    let Some(handles) = with_bot(|state| {
+    let Some((acl, auth)) = with_bot(|state| {
         (
             vec![
                 state.acl.list,
@@ -511,24 +589,29 @@ fn show_tab(index: i32) {
                 state.acl.status,
             ],
             vec![
+                state.tokens.title,
+                state.tokens.hint,
+                state.tokens.list,
+                state.tokens.revoke,
+                state.tokens.refresh,
+                state.tokens.status,
+                state.keys.title,
+                state.keys.hint,
                 state.keys.list,
                 state.keys.name,
                 state.keys.create,
                 state.keys.revoke,
+                state.keys.status,
             ],
-            vec![state.tokens.list, state.tokens.revoke],
         )
     }) else {
         return;
     };
-    for hwnd in handles.0 {
+    for hwnd in acl {
         let _ = unsafe { ShowWindow(hwnd, if index == 0 { SW_SHOW } else { SW_HIDE }) };
     }
-    for hwnd in handles.1 {
-        let _ = unsafe { ShowWindow(hwnd, if index == 1 { SW_SHOW } else { SW_HIDE }) };
-    }
-    for hwnd in handles.2 {
-        let _ = unsafe { ShowWindow(hwnd, if index == 2 { SW_SHOW } else { SW_HIDE }) };
+    for hwnd in auth {
+        let _ = unsafe { ShowWindow(hwnd, if index != 0 { SW_SHOW } else { SW_HIDE }) };
     }
 }
 
@@ -561,24 +644,35 @@ fn refresh_bot_list() {
 }
 
 fn refresh_detail() {
-    let Some((acl_list, keys_list, tokens_list, acl_status, toggle_text, pending, detail)) =
-        with_bot(|state| {
-            (
-                state.acl.list,
-                state.keys.list,
-                state.tokens.list,
-                state.acl.status,
-                state.detail.as_ref().map(|d| {
-                    if d.bot.disabled {
-                        "启用 Bot"
-                    } else {
-                        "禁用 Bot"
-                    }
-                }),
-                state.pending_rules.clone(),
-                state.detail.clone(),
-            )
-        })
+    let Some((
+        acl_list,
+        keys_list,
+        tokens_list,
+        acl_status,
+        token_status,
+        key_status,
+        toggle_text,
+        pending,
+        detail,
+    )) = with_bot(|state| {
+        (
+            state.acl.list,
+            state.keys.list,
+            state.tokens.list,
+            state.acl.status,
+            state.tokens.status,
+            state.keys.status,
+            state.detail.as_ref().map(|d| {
+                if d.bot.disabled {
+                    "启用 Bot"
+                } else {
+                    "禁用 Bot"
+                }
+            }),
+            state.pending_rules.clone(),
+            state.detail.clone(),
+        )
+    })
     else {
         return;
     };
@@ -620,25 +714,42 @@ fn refresh_detail() {
                 acl_status,
                 &format!("{} · 共 {} 条规则", detail.bot.name, pending.len()),
             );
+            util::set_window_text(token_status, &format!("{} 个令牌", detail.tokens.len()));
+            util::set_window_text(key_status, &format!("{} 个密钥", detail.secret_keys.len()));
         }
         for key in &detail.secret_keys {
-            let row = [
-                key.name.clone(),
-                key.key_prefix.clone(),
-                if key.revoked { "已吊销" } else { "有效" }.to_string(),
-            ];
+            let status = if key.revoked {
+                "已撤销".to_string()
+            } else {
+                format!("有效 · {}", format_unix_ms(key.created_at))
+            };
+            let row = [key.name.clone(), key.key_prefix.clone(), status];
             unsafe { util::add_list_row(keys_list, &row) };
         }
+        let now = now_unix_secs();
         for token in &detail.tokens {
+            let status = if token.revoked {
+                "已撤销".to_string()
+            } else if token.access_expires_at <= now {
+                "已过期".to_string()
+            } else if token.refresh_expires_at.is_some() {
+                "有效（含刷新令牌）".to_string()
+            } else {
+                "有效".to_string()
+            };
             let row = [
-                token.client_id.clone(),
-                format_ts(token.access_expires_at),
-                if token.revoked { "已吊销" } else { "有效" }.to_string(),
+                oauth_client_label(token.client_name.as_deref(), &token.client_id),
+                format_unix_secs(token.access_expires_at),
+                status,
             ];
             unsafe { util::add_list_row(tokens_list, &row) };
         }
     } else {
-        unsafe { util::set_window_text(acl_status, "选择左侧 Bot 以编辑 ACL") };
+        unsafe {
+            util::set_window_text(acl_status, "选择左侧 Bot 以编辑 ACL");
+            util::set_window_text(token_status, "未选择 Bot");
+            util::set_window_text(key_status, "未选择 Bot");
+        }
     }
     SUPPRESS_BOT_SELECTION.with(|flag| flag.set(false));
     with_bot_mut(|state| {
@@ -669,9 +780,9 @@ pub fn handle_event(event: &UiEvent) {
             refresh_bot_list();
             let first = with_bot(|s| s.selected_bot).flatten();
             if let Some(id) = first {
-                if selected != Some(id) || with_bot(|s| s.detail.is_none()).unwrap_or(true) {
-                    send_command(UiCommand::LoadBotDetail(id));
-                }
+                // Always reload the detail: OAuth tokens minted through `/oauth/token` would
+                // otherwise never appear after the first selection.
+                send_command(UiCommand::LoadBotDetail(id));
             } else {
                 with_bot_mut(|state| {
                     state.detail = None;
@@ -708,31 +819,6 @@ pub fn handle_event(event: &UiEvent) {
 
 fn yes(value: bool) -> String {
     if value { "✓" } else { "—" }.to_string()
-}
-
-fn format_ts(ts: i64) -> String {
-    if ts <= 0 {
-        return "—".to_string();
-    }
-    let days = ts / 86_400;
-    let seconds = ts % 86_400;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        seconds / 3_600,
-        (seconds % 3_600) / 60
-    )
 }
 
 fn selected_bot_id() -> Option<i64> {
@@ -949,6 +1035,17 @@ fn revoke_token() {
     }
 }
 
+fn refresh_authorization() {
+    let bot_id = with_bot(|state| state.selected_bot).flatten();
+    send_command(UiCommand::LoadBots);
+    if let Some(bot_id) = bot_id {
+        send_command(UiCommand::LoadBotDetail(bot_id));
+    }
+    if let Some(status) = with_bot(|state| state.tokens.status) {
+        unsafe { util::set_window_text(status, "正在刷新授权数据…") };
+    }
+}
+
 unsafe extern "system" fn bot_wndproc(
     hwnd: HWND,
     message: u32,
@@ -990,6 +1087,7 @@ unsafe extern "system" fn bot_wndproc(
                     ID_CREATE_KEY => create_key(),
                     ID_REVOKE_KEY => revoke_key(),
                     ID_REVOKE_TOKEN => revoke_token(),
+                    ID_REFRESH_TOKENS => refresh_authorization(),
                     _ => {}
                 }
             }

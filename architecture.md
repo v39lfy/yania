@@ -430,14 +430,14 @@ vector_index_kind = "ivf_pq"
 
 | 界面模块 | 功能要点 | macOS AppKit 控件 | Windows Win32 控件 |
 | :--- | :--- | :--- | :--- |
-| 主窗口与分栏 | 左侧目录/搜索 + 右侧编辑/预览，支持拖拽调整宽度 | `NSWindow` + `NSSplitView` | 顶层 `HWND` + 自定义 Splitter + DWM Dark Mode + Per-Monitor DPI v2 |
-| 顶部工具栏 | 切换目录、搜索框、编辑/分屏/预览切换、保存（含未保存圆点）、MCP 状态徽标、「Bot 权限」按钮、「设置」按钮 | `NSToolbar` / 顶部栏 `NSView` + `NSSearchField` + `NSSegmentedControl` + `NSButton` | 顶部 ToolBar / Rebar 区域 + `EDIT` 搜索框 + 原生按钮与状态标签 |
-| 目录树 | 展示 Group（含同名首页标识）与文件；点击打开；右键新建根页/子页/同名首页/删除；拖拽移动与排序 | `NSScrollView` + `NSOutlineView` + `NSMenu` | `SysTreeView32` (`TVS_HASLINES \| TVS_HASBUTTONS \| TVS_SHOWSELALWAYS`) + `TrackPopupMenu` |
+| 主窗口与分栏 | 左侧目录/搜索 + 右侧编辑/预览；分隔条命中区 ≥12pt、可见线 1pt，编辑/预览最小宽度 180pt，侧栏最小 180pt 且不超过窗口一半；单栏模式仅保留一个 arranged subview，不绘制分隔条，切回分栏恢复上次比例 | `NSWindow` + 自定义 `NSSplitView` 子类 + `NSSplitViewDelegate` | 顶层 `HWND` + 8px DPI 缩放分隔区 + 最小面板宽度 + DWM Dark Mode + Per-Monitor DPI v2 |
+| 顶部工具栏 | 新建页面、搜索框、编辑/分屏/预览切换、保存（含未保存圆点）、MCP 状态徽标、「Bot & MCP」按钮、「设置」按钮；**不再提供“打开目录”**，知识库根目录只能从设置窗口切换 | 顶部栏 `NSView` + `NSSearchField` + `NSSegmentedControl` + `NSButton` | 顶部 ToolBar / Rebar 区域 + `EDIT` 搜索框 + 原生按钮与状态标签 |
+| 目录树 | 展示 Group 与文件；名称统一去掉尾部 `.md`/`.markdown`，Group 不再加前缀、不再标记“首页”；点击打开；右键以实际点击节点为目标执行新建根页/子页/同名首页/删除；拖拽移动与排序 | `NSScrollView` + `NSOutlineView` + `NSMenu` | `SysTreeView32` (`TVS_HASLINES \| TVS_HASBUTTONS \| TVS_SHOWSELALWAYS`) + `TVM_HITTEST` + `TrackPopupMenu` |
 | 搜索结果 | 输入关键词防抖检索，列表展示路径、标题路径与片段，点击直跳页面与行号 | `NSTableView`（覆盖侧栏列表区） | `SysListView32`（`LVS_REPORT`） |
 | 编辑器与预览 | 纯文本编辑（`Cmd/Ctrl+S` 保存、未保存切换前原生确认弹窗）+ 分屏/预览切换 | `NSTextView`（编辑 + 只读 `NSAttributedString` 预览） | `Msftedit.dll` `RICHEDIT50W`（纯文本编辑 + 只读 RTF 预览） |
-| Bot & MCP 权限中心 | MCP 地址一键复制与启停；Bot 列表；右侧三页签：① 可视化 Allow/Deny 规则表（默认拒绝全勾 R/W/D，支持树下拉+手输路径）② SK 列表/新建（一次性明文弹窗+复制）/吊销 ③ OAuth 令牌列表/吊销 | 独立 `NSWindow` / `NSPanel` + `NSTabView` + `NSTableView` + `NSPopUpButton` + `NSButton(checkbox)` | 独立模型窗口 + `SysTabControl32` + `SysListView32` + `COMBOBOX` + `BUTTON(BS_AUTOCHECKBOX)` |
-| OAuth 2.1 授权确认窗 | 后台收到授权请求自动弹出并前置；选新建 Bot 或已有 Bot（自动回显已有规则）；可视化 Allow/Deny 规则表；拒绝/同意按钮 | 模态 `NSPanel` + `NSApp.activateIgnoringOtherApps(true)` | 置顶 Dialog + `SetForegroundWindow` |
-| 设置与目录选择 | 选择本地知识库文件夹、修改 MCP 端口/自动启动、查看索引统计与手动重建索引 | `NSOpenPanel`（`canChooseDirectories = true`）+ 设置 `NSPanel` | `IFileOpenDialog`（`FOS_PICKFOLDERS`）+ 设置 Dialog |
+| Bot & MCP 权限中心 | MCP 地址一键复制与启停；Bot 列表；右侧两页签：①「目录权限 (ACL)」可视化 Allow/Deny 规则表（默认拒绝全勾 R/W/D，支持树下拉+手输路径）②「授权管理」上区 OAuth 2.1 授权令牌（客户端/过期时间/状态、撤销选中、刷新）与下区静态密钥 SK（名称/前缀/状态、一次性明文弹窗+复制、撤销选中），两区标题与说明明确分隔 | 独立 `NSWindow` + `NSTabView` + `NSTableView` + `NSPopUpButton` + `NSButton(checkbox)` | 独立模型窗口 + `SysTabControl32` + `SysListView32` + `COMBOBOX` + `BUTTON(BS_AUTOCHECKBOX)` |
+| OAuth 2.1 授权确认窗 | 后台收到授权请求自动弹出并置顶（浮动层级/跨 Space/全屏辅助）；选择新建 Bot 或已有 Bot（自动回显已有规则）；可视化 Allow/Deny 规则表；同意/拒绝后窗口立即关闭并释放；点击红 X 等同拒绝并回传 `deny` | 浮动 `NSWindow` + `NSFloatingWindowLevel` + `activateIgnoringOtherApps(true)` + `orderFrontRegardless()` + `NSWindowDelegate` | `WS_EX_TOPMOST` + `SetWindowPos(HWND_TOPMOST)` + `SetForegroundWindow`；同意/拒绝/关闭均 `DestroyWindow` |
+| 设置与目录选择 | 唯一的知识库根目录切换入口；修改 MCP 端口/自动启动、查看索引统计与手动重建索引 | `NSOpenPanel`（`canChooseDirectories = true`）+ 设置 `NSWindow` | `IFileOpenDialog`（`FOS_PICKFOLDERS`）+ 设置 Dialog |
 
 ### 7.3 跨平台验证与构建诚实原则
 - 本机开发环境为 macOS arm64（`aarch64-apple-darwin`）：

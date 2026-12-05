@@ -16,7 +16,10 @@ use objc2_app_kit::{
 use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize, NSString};
 
 use crate::auth::policy::{AclRule, Effect, ScopeType};
-use crate::ui::{BotDetail, BotInfo, UiCommand, UiEvent};
+use crate::ui::{
+    BotDetail, BotInfo, OauthTokenInfo, UiCommand, UiEvent, format_unix_ms, format_unix_secs,
+    now_unix_secs, oauth_client_label,
+};
 
 use super::{
     catalog_scope_options, current_mcp_running, current_port, prompt_text, scope_for_text,
@@ -137,10 +140,10 @@ fn on_bots_loaded(bots: Vec<BotInfo>) {
         set_heading("未选择 Bot");
         reload_all_ui();
     }
-    if with_bot(|state| state.detail.is_none()).unwrap_or(false) {
-        if let Some(first) = next {
-            send_command(UiCommand::LoadBotDetail(first));
-        }
+    if let Some(first) = next {
+        // Always reload the chosen detail. Previously this only fired when no detail was loaded,
+        // so tokens minted through `/oauth/token` never refreshed after the first selection.
+        send_command(UiCommand::LoadBotDetail(first));
     }
 }
 
@@ -529,96 +532,120 @@ impl BotState {
         acl_view.addSubview(&acl_status);
 
         let acl_item = NSTabViewItem::new();
-        acl_item.setLabel(&NSString::from_str("ACL 规则"));
+        acl_item.setLabel(&NSString::from_str("目录权限 (ACL)"));
         acl_item.setView(Some(&acl_view));
         tab_view.addTabViewItem(&acl_item);
 
-        // Secret keys tab.
-        let key_view = NSView::new(mtm);
-        key_view.setFrame(NSRect::new(
+        // Authorization manager: OAuth tokens above, static keys below.
+        let auth_view = NSView::new(mtm);
+        auth_view.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(710.0, 540.0),
         ));
+
+        let oauth_title = label(mtm, "OAuth 2.1 授权令牌", 8.0, 514.0, 690.0, true);
+        auth_view.addSubview(&oauth_title);
+        let oauth_hint = label(
+            mtm,
+            "第三方 MCP 客户端接入上方地址后自动弹窗授权",
+            8.0,
+            492.0,
+            690.0,
+            false,
+        );
+        oauth_hint.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        auth_view.addSubview(&oauth_hint);
+
+        let tokens_table = NSTableView::new(mtm);
+        tokens_table.addTableColumn(&sidebar::make_column(mtm, "client", "客户端", 260.0));
+        tokens_table.addTableColumn(&sidebar::make_column(
+            mtm,
+            "expiry",
+            "过期时间 (UTC)",
+            210.0,
+        ));
+        tokens_table.addTableColumn(&sidebar::make_column(mtm, "status", "状态", 186.0));
+        tokens_table.setRowHeight(22.0);
+        let token_source = TokenSource::new(mtm);
+        let token_data: &ProtocolObject<dyn NSTableViewDataSource> =
+            ProtocolObject::from_ref(&*token_source);
+        unsafe { tokens_table.setDataSource(Some(token_data)) };
+        let tokens_scroll = sidebar::make_scroll(mtm, &tokens_table, 690.0, 166.0);
+        tokens_scroll.setFrame(NSRect::new(
+            NSPoint::new(8.0, 320.0),
+            NSSize::new(694.0, 166.0),
+        ));
+        auth_view.addSubview(&tokens_scroll);
+        let revoke_token = button(mtm, "撤销选中令牌", 50, &target);
+        revoke_token.setFrame(NSRect::new(
+            NSPoint::new(8.0, 284.0),
+            NSSize::new(120.0, 28.0),
+        ));
+        auth_view.addSubview(&revoke_token);
+        let refresh_token = button(mtm, "刷新", 51, &target);
+        refresh_token.setFrame(NSRect::new(
+            NSPoint::new(136.0, 284.0),
+            NSSize::new(72.0, 28.0),
+        ));
+        auth_view.addSubview(&refresh_token);
+        let token_status = label(mtm, "", 216.0, 288.0, 486.0, false);
+        token_status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        auth_view.addSubview(&token_status);
+
+        let key_title = label(mtm, "静态密钥 (SK)", 8.0, 250.0, 690.0, true);
+        auth_view.addSubview(&key_title);
+        let key_hint = label(
+            mtm,
+            "用于不支持 OAuth 的脚本或客户端，以 Bearer Token 方式访问",
+            8.0,
+            230.0,
+            690.0,
+            false,
+        );
+        key_hint.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        auth_view.addSubview(&key_hint);
+
         let keys_table = NSTableView::new(mtm);
-        keys_table.addTableColumn(&sidebar::make_column(mtm, "name", "名称", 200.0));
-        keys_table.addTableColumn(&sidebar::make_column(mtm, "prefix", "前缀", 170.0));
+        keys_table.addTableColumn(&sidebar::make_column(mtm, "name", "名称", 220.0));
+        keys_table.addTableColumn(&sidebar::make_column(mtm, "prefix", "前缀", 190.0));
         keys_table.addTableColumn(&sidebar::make_column(mtm, "status", "状态", 240.0));
         keys_table.setRowHeight(22.0);
         let key_source = KeySource::new(mtm);
         let key_data: &ProtocolObject<dyn NSTableViewDataSource> =
             ProtocolObject::from_ref(&*key_source);
         unsafe { keys_table.setDataSource(Some(key_data)) };
-        let keys_scroll = sidebar::make_scroll(mtm, &keys_table, 690.0, 420.0);
+        let keys_scroll = sidebar::make_scroll(mtm, &keys_table, 690.0, 124.0);
         keys_scroll.setFrame(NSRect::new(
-            NSPoint::new(8.0, 96.0),
-            NSSize::new(694.0, 424.0),
+            NSPoint::new(8.0, 100.0),
+            NSSize::new(694.0, 124.0),
         ));
-        key_view.addSubview(&keys_scroll);
+        auth_view.addSubview(&keys_scroll);
         let key_name = NSTextField::textFieldWithString(&NSString::from_str("default"), mtm);
         key_name.setFrame(NSRect::new(
-            NSPoint::new(8.0, 56.0),
+            NSPoint::new(8.0, 58.0),
             NSSize::new(200.0, 26.0),
         ));
-        key_view.addSubview(&key_name);
+        auth_view.addSubview(&key_name);
         let create_key = button(mtm, "生成密钥", 40, &target);
         create_key.setFrame(NSRect::new(
-            NSPoint::new(218.0, 52.0),
+            NSPoint::new(218.0, 56.0),
             NSSize::new(96.0, 28.0),
         ));
-        key_view.addSubview(&create_key);
-        let revoke_key = button(mtm, "撤销选中", 41, &target);
+        auth_view.addSubview(&create_key);
+        let revoke_key = button(mtm, "撤销选中密钥", 41, &target);
         revoke_key.setFrame(NSRect::new(
-            NSPoint::new(322.0, 52.0),
-            NSSize::new(96.0, 28.0),
-        ));
-        key_view.addSubview(&revoke_key);
-        let key_status = label(mtm, "", 8.0, 20.0, 690.0, false);
-        key_status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        key_view.addSubview(&key_status);
-        let key_item = NSTabViewItem::new();
-        key_item.setLabel(&NSString::from_str("密钥 (SK)"));
-        key_item.setView(Some(&key_view));
-        tab_view.addTabViewItem(&key_item);
-
-        // OAuth tokens tab.
-        let token_view = NSView::new(mtm);
-        token_view.setFrame(NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(710.0, 540.0),
-        ));
-        let tokens_table = NSTableView::new(mtm);
-        tokens_table.addTableColumn(&sidebar::make_column(mtm, "client", "客户端", 240.0));
-        tokens_table.addTableColumn(&sidebar::make_column(
-            mtm,
-            "expiry",
-            "过期时间 (UTC)",
-            220.0,
-        ));
-        tokens_table.addTableColumn(&sidebar::make_column(mtm, "status", "状态", 180.0));
-        tokens_table.setRowHeight(22.0);
-        let token_source = TokenSource::new(mtm);
-        let token_data: &ProtocolObject<dyn NSTableViewDataSource> =
-            ProtocolObject::from_ref(&*token_source);
-        unsafe { tokens_table.setDataSource(Some(token_data)) };
-        let tokens_scroll = sidebar::make_scroll(mtm, &tokens_table, 690.0, 440.0);
-        tokens_scroll.setFrame(NSRect::new(
-            NSPoint::new(8.0, 76.0),
-            NSSize::new(694.0, 444.0),
-        ));
-        token_view.addSubview(&tokens_scroll);
-        let revoke_token = button(mtm, "撤销选中令牌", 50, &target);
-        revoke_token.setFrame(NSRect::new(
-            NSPoint::new(8.0, 36.0),
+            NSPoint::new(322.0, 56.0),
             NSSize::new(120.0, 28.0),
         ));
-        token_view.addSubview(&revoke_token);
-        let token_status = label(mtm, "", 136.0, 40.0, 560.0, false);
-        token_status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        token_view.addSubview(&token_status);
-        let token_item = NSTabViewItem::new();
-        token_item.setLabel(&NSString::from_str("OAuth 令牌"));
-        token_item.setView(Some(&token_view));
-        tab_view.addTabViewItem(&token_item);
+        auth_view.addSubview(&revoke_key);
+        let key_status = label(mtm, "", 8.0, 26.0, 690.0, false);
+        key_status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        auth_view.addSubview(&key_status);
+
+        let auth_item = NSTabViewItem::new();
+        auth_item.setLabel(&NSString::from_str("授权管理"));
+        auth_item.setView(Some(&auth_view));
+        tab_view.addTabViewItem(&auth_item);
 
         Some(Self {
             window,
@@ -943,6 +970,18 @@ fn revoke_token() {
     status.setStringValue(&NSString::from_str("正在撤销令牌…"));
 }
 
+/// Manual refresh for the authorization tab: reload the bot list and the current detail.
+fn refresh_authorization() {
+    let detail_id = with_bot(|state| state.detail.as_ref().map(|detail| detail.bot.id)).flatten();
+    send_command(UiCommand::LoadBots);
+    if let Some(detail_id) = detail_id {
+        send_command(UiCommand::LoadBotDetail(detail_id));
+    }
+    if let Some(status) = with_bot(|state| state.token_status.clone()) {
+        status.setStringValue(&NSString::from_str("正在刷新授权数据…"));
+    }
+}
+
 fn show_one_time_key(plaintext: &str) {
     let mtm = MainThreadMarker::new().expect("main thread");
     let pasteboard = NSPasteboard::generalPasteboard();
@@ -1031,27 +1070,8 @@ fn rule_text(rule: &AclRule) -> String {
     format!("{effect}  ·  {scope}  ·  {perms}")
 }
 
-fn format_ts(ms: i64) -> String {
-    if ms <= 0 {
-        return "—".to_string();
-    }
-    let secs = ms / 1000;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    // Civil-from-days conversion (Howard Hinnant), UTC.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+fn token_client(token: &OauthTokenInfo) -> String {
+    oauth_client_label(token.client_name.as_deref(), &token.client_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,7 +1236,7 @@ define_class!(
                         if key.revoked {
                             "已撤销".to_string()
                         } else {
-                            format!("有效 · 创建于 {}", format_ts(key.created_at))
+                            format!("有效 · 创建于 {}", format_unix_ms(key.created_at))
                         }
                     }
                     _ => key.name.clone(),
@@ -1272,12 +1292,9 @@ define_class!(
                 .unwrap_or_default();
             with_bot(|state| {
                 let token = state.detail.as_ref()?.tokens.get(row as usize)?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
+                let now = now_unix_secs();
                 let text = match identifier.as_str() {
-                    "expiry" => format_ts(token.access_expires_at),
+                    "expiry" => format_unix_secs(token.access_expires_at),
                     "status" => {
                         if token.revoked {
                             "已撤销".to_string()
@@ -1289,7 +1306,7 @@ define_class!(
                             "有效".to_string()
                         }
                     }
-                    _ => token.client_id.clone(),
+                    _ => token_client(token),
                 };
                 Some(unsafe { Retained::cast_unchecked(NSString::from_str(&text)) })
             })
@@ -1338,6 +1355,7 @@ define_class!(
                 40 => create_key(),
                 41 => revoke_key(),
                 50 => revoke_token(),
+                51 => refresh_authorization(),
                 _ => {}
             }
         }

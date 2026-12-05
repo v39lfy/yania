@@ -11,9 +11,10 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::LVN_ITEMCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_SELCHANGE, CreateWindowExW, DefWindowProcW, DestroyWindow, HICON, IDC_ARROW, LoadCursorW,
-    RegisterClassW, SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_DESTROY, WM_NOTIFY, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    CBN_SELCHANGE, CreateWindowExW, DefWindowProcW, DestroyWindow, HICON, HWND_TOPMOST, IDC_ARROW,
+    LoadCursorW, RegisterClassW, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
+    WM_NOTIFY, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
     WS_VISIBLE,
 };
 
@@ -104,7 +105,7 @@ unsafe fn create(data: ConsentPromptData) {
     let title = util::wide(&format!("OAuth 授权请求 — {}", data.client_name));
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
+            WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
             CLASS_NAME,
             util::pwstr(&title),
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
@@ -230,6 +231,15 @@ unsafe fn create(data: ConsentPromptData) {
     refresh_rules();
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
         let _ = SetForegroundWindow(hwnd);
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(hwnd);
     }

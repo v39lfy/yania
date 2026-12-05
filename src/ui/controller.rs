@@ -147,6 +147,16 @@ pub async fn open_workspace(
                             }));
                         }
                         Ok(crate::auth::consent::ConsentEvent::Resolved { .. }) => {}
+                        Ok(crate::auth::consent::ConsentEvent::BotTokensChanged { bot_id }) => {
+                            if let Ok(list) = auth.list_bots() {
+                                notifier.post(UiEvent::BotsLoaded(
+                                    list.iter().map(bot_info).collect(),
+                                ));
+                            }
+                            if let Ok(detail) = build_bot_detail(&auth, bot_id) {
+                                notifier.post(UiEvent::BotDetailLoaded(detail));
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -701,7 +711,7 @@ impl AppController {
         let Some(ws) = self.workspace.as_ref() else {
             return;
         };
-        match build_bot_detail(ws, bot_id) {
+        match build_bot_detail(&ws.auth, bot_id) {
             Ok(detail) => self.notifier.post(UiEvent::BotDetailLoaded(detail)),
             Err(err) => self.toast(format!("读取 Bot 详情失败: {err}"), true),
         }
@@ -813,6 +823,14 @@ impl AppController {
         let Some(ws) = self.workspace.as_ref() else {
             return;
         };
+        let requested_bot = match &bot_choice {
+            UiBotChoice::Existing(id) => Some(*id),
+            UiBotChoice::New { .. } => None,
+        };
+        let requested_name = match &bot_choice {
+            UiBotChoice::New { name, .. } => Some(name.clone()),
+            UiBotChoice::Existing(_) => None,
+        };
         let decision = if !approve {
             ConsentDecision::Deny
         } else {
@@ -838,21 +856,35 @@ impl AppController {
         match ws.auth.resolve_consent(consent_id, decision) {
             Ok(_url) => {
                 self.toast("OAuth 授权请求已处理", false);
+                // Push both lists immediately: consent may have created a bot or changed an
+                // existing bot's rules, and the browser's token exchange will follow shortly.
                 self.post_bots();
+                let detail_id = requested_bot.or_else(|| {
+                    requested_name.and_then(|name| {
+                        ws.auth
+                            .list_bots()
+                            .ok()?
+                            .into_iter()
+                            .filter(|bot| bot.name == name)
+                            .map(|bot| bot.id)
+                            .max()
+                    })
+                });
+                if let Some(detail_id) = detail_id {
+                    self.post_bot_detail(detail_id);
+                }
             }
             Err(err) => self.toast(format!("处理授权失败: {err}"), true),
         }
     }
 }
 
-fn build_bot_detail(ws: &Workspace, bot_id: i64) -> Result<BotDetail> {
-    let bot = ws
-        .auth
+fn build_bot_detail(auth: &AuthService, bot_id: i64) -> Result<BotDetail> {
+    let bot = auth
         .get_bot(bot_id)?
         .ok_or_else(|| YaniaError::NotFound(format!("bot id={bot_id}")))?;
-    let rules = ws.auth.get_bot_acl(bot_id)?;
-    let secret_keys = ws
-        .auth
+    let rules = auth.get_bot_acl(bot_id)?;
+    let secret_keys = auth
         .list_secret_keys(bot_id)?
         .into_iter()
         .map(|k| SecretKeyInfo {
@@ -864,13 +896,13 @@ fn build_bot_detail(ws: &Workspace, bot_id: i64) -> Result<BotDetail> {
             last_used_at: k.last_used_at,
         })
         .collect();
-    let tokens = ws
-        .auth
+    let tokens = auth
         .list_bot_tokens(bot_id)?
         .into_iter()
         .map(|t| OauthTokenInfo {
             id: t.id,
             client_id: t.client_id,
+            client_name: t.client_name,
             access_expires_at: t.access_expires_at,
             refresh_expires_at: t.refresh_expires_at,
             revoked: t.revoked_at.is_some(),
@@ -897,8 +929,10 @@ fn _assert_commands_clone(cmd: &UiCommand) -> UiCommand {
 mod tests {
     use super::*;
     use crate::auth::consent::ConsentRequest;
+    use crate::auth::crypto::pkce_s256;
     use crate::auth::policy::{AclRule, ScopeType};
     use crate::config::EmbedderConfig;
+    use crate::ui::now_unix_secs;
     use std::time::Instant;
 
     /// Deterministic offline embedder: no model download, no network, fixed dimension.
@@ -1201,6 +1235,188 @@ mod tests {
 
         let workspace = controller.workspace.as_ref().unwrap();
         assert_eq!(workspace.auth.get_bot_acl(bot_id).unwrap(), rules);
+
+        finish(&mut controller).await;
+    }
+
+    fn query_param(url: &str, key: &str) -> Option<String> {
+        let query = url.split_once('?')?.1;
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == key).then(|| value.to_string())
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oauth_token_issue_event_and_revoke_invalidate_old_token() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut controller, queue) = controller(temp.path());
+        controller.initialize().await;
+        drain(&queue);
+
+        let bot_id = {
+            let workspace = controller.workspace.as_ref().unwrap();
+            let bot = workspace.auth.create_bot("token-agent", "test").unwrap();
+            workspace
+                .auth
+                .set_bot_acl(bot.id, &[AclRule::new(ScopeType::All, true, false, false)])
+                .unwrap();
+            bot.id
+        };
+        let client = {
+            let workspace = controller.workspace.as_ref().unwrap();
+            workspace
+                .auth
+                .register_oauth_client(
+                    "Test Client",
+                    &["http://127.0.0.1/callback".to_string()],
+                    None,
+                )
+                .unwrap()
+        };
+        let verifier = "test-verifier-0123456789";
+        {
+            let workspace = controller.workspace.as_ref().unwrap();
+            workspace.auth.consents().insert(ConsentRequest {
+                consent_id: "consent-token".to_string(),
+                client_id: client.client_id.clone(),
+                client_name: client.client_name.clone(),
+                redirect_uri: "http://127.0.0.1/callback".to_string(),
+                state: Some("state-2".to_string()),
+                code_challenge: pkce_s256(verifier),
+                suggested_scopes: vec!["read".to_string()],
+                created: Instant::now(),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let prompt = drain(&queue)
+            .into_iter()
+            .find_map(|event| match event {
+                UiEvent::OAuthConsentRequested(data) => Some(data),
+                _ => None,
+            })
+            .expect("consent prompt is delivered");
+        assert_eq!(prompt.client_name, "Test Client");
+
+        controller
+            .dispatch(UiCommand::ResolveOAuthConsent {
+                consent_id: "consent-token".to_string(),
+                approve: true,
+                bot_choice: UiBotChoice::Existing(bot_id),
+                rules: Vec::new(),
+            })
+            .await;
+        let resolved = drain(&queue);
+        assert!(
+            resolved
+                .iter()
+                .any(|event| matches!(event, UiEvent::BotsLoaded(_))),
+            "approval refreshes the bot list: {resolved:#?}"
+        );
+        assert!(
+            resolved.iter().any(|event| matches!(
+                event,
+                UiEvent::BotDetailLoaded(detail) if detail.bot.id == bot_id
+            )),
+            "approval refreshes the selected bot detail: {resolved:#?}"
+        );
+
+        let redirect_url = {
+            let workspace = controller.workspace.as_ref().unwrap();
+            workspace
+                .auth
+                .consents()
+                .get("consent-token")
+                .and_then(|status| status.redirect_url)
+                .expect("consent resolved to a redirect")
+        };
+        let code = query_param(&redirect_url, "code").expect("redirect carries an auth code");
+
+        let issued = {
+            let auth = &controller.workspace.as_ref().unwrap().auth;
+            auth.oauth_token_exchange(
+                "authorization_code",
+                Some(&code),
+                Some("http://127.0.0.1/callback"),
+                &client.client_id,
+                Some(verifier),
+                None,
+                "test-peer",
+            )
+            .unwrap()
+        };
+        assert!(issued.access_token.starts_with("yania_at_"));
+        {
+            let auth = &controller.workspace.as_ref().unwrap().auth;
+            assert!(
+                auth.authenticate_bearer(&issued.access_token).is_ok(),
+                "freshly exchanged token is valid"
+            );
+        }
+
+        // The token was minted outside the GUI; the BotTokensChanged broadcast must push a fresh
+        // detail event without any manual reload.
+        let mut detail_with_token = None;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for event in drain(&queue) {
+                if let UiEvent::BotDetailLoaded(detail) = event
+                    && detail.bot.id == bot_id
+                    && !detail.tokens.is_empty()
+                {
+                    detail_with_token = Some(detail);
+                }
+            }
+            if detail_with_token.is_some() {
+                break;
+            }
+        }
+        let detail = detail_with_token.expect("background token-change event refreshes the UI");
+        let token = detail
+            .tokens
+            .iter()
+            .find(|token| !token.revoked)
+            .expect("issued token appears in the detail");
+        assert!(
+            token.access_expires_at > now_unix_secs(),
+            "access expiry is a Unix-seconds timestamp in the future"
+        );
+        assert_eq!(token.client_name.as_deref(), Some("Test Client"));
+        let token_id = token.id;
+
+        controller
+            .dispatch(UiCommand::RevokeBotToken { bot_id, token_id })
+            .await;
+
+        let mut revoked_detail = None;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for event in drain(&queue) {
+                if let UiEvent::BotDetailLoaded(detail) = event
+                    && detail.bot.id == bot_id
+                    && detail
+                        .tokens
+                        .iter()
+                        .any(|token| token.id == token_id && token.revoked)
+                {
+                    revoked_detail = Some(detail);
+                }
+            }
+            if revoked_detail.is_some() {
+                break;
+            }
+        }
+        assert!(
+            revoked_detail.is_some(),
+            "revocation refreshes the detail and marks the token revoked"
+        );
+        {
+            let auth = &controller.workspace.as_ref().unwrap().auth;
+            assert!(
+                auth.authenticate_bearer(&issued.access_token).is_err(),
+                "the old access token must be rejected after revocation"
+            );
+        }
 
         finish(&mut controller).await;
     }

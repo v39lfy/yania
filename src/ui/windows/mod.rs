@@ -60,13 +60,13 @@ use crate::store::repo::SearchHit;
 
 use super::{
     Background, EventQueue, McpRuntimeStatus, UiBotChoice, UiCommand, UiEvent, UiNotifier,
+    child_page_dir, display_node_name, group_home_page_path,
 };
 
 // ---------------------------------------------------------------------------
 // Control / menu identifiers
 // ---------------------------------------------------------------------------
 
-pub(super) const ID_OPEN: u16 = 100;
 pub(super) const ID_NEW_ROOT: u16 = 101;
 pub(super) const ID_SAVE: u16 = 102;
 pub(super) const ID_SETTINGS: u16 = 103;
@@ -256,7 +256,6 @@ struct Chrome {
     preview: HWND,
     search_field: HWND,
     status: HWND,
-    open_button: HWND,
     new_button: HWND,
     edit_mode_button: HWND,
     split_mode_button: HWND,
@@ -278,7 +277,6 @@ fn chrome_now() -> Option<Chrome> {
         preview: s.preview,
         search_field: s.search_field,
         status: s.status,
-        open_button: s.open_button,
         new_button: s.new_button,
         edit_mode_button: s.edit_mode_button,
         split_mode_button: s.split_mode_button,
@@ -302,16 +300,15 @@ fn layout_ui(c: Chrome) {
     let content_height = (height - top - status_height).max(1);
     let sidebar_width = s(250);
     unsafe {
-        util::move_child(c.open_button, s(10), s(8), s(48), s(28));
-        util::move_child(c.new_button, s(64), s(8), s(48), s(28));
-        util::move_child(c.search_field, s(118), s(8), s(180), s(28));
-        util::move_child(c.edit_mode_button, s(304), s(8), s(46), s(28));
-        util::move_child(c.split_mode_button, s(354), s(8), s(46), s(28));
-        util::move_child(c.preview_mode_button, s(404), s(8), s(46), s(28));
-        util::move_child(c.save_button, s(458), s(8), s(48), s(28));
-        util::move_child(c.mcp_button, s(512), s(8), s(150), s(28));
-        util::move_child(c.bots_button, s(668), s(8), s(84), s(28));
-        util::move_child(c.settings_button, s(756), s(8), s(48), s(28));
+        util::move_child(c.new_button, s(10), s(8), s(48), s(28));
+        util::move_child(c.search_field, s(64), s(8), s(180), s(28));
+        util::move_child(c.edit_mode_button, s(250), s(8), s(46), s(28));
+        util::move_child(c.split_mode_button, s(300), s(8), s(46), s(28));
+        util::move_child(c.preview_mode_button, s(350), s(8), s(46), s(28));
+        util::move_child(c.save_button, s(402), s(8), s(48), s(28));
+        util::move_child(c.mcp_button, s(456), s(8), s(150), s(28));
+        util::move_child(c.bots_button, s(614), s(8), s(84), s(28));
+        util::move_child(c.settings_button, s(704), s(8), s(48), s(28));
         util::move_child(
             c.status,
             s(8),
@@ -341,7 +338,9 @@ fn layout_content_ui(c: Chrome, width: i32, top: i32, height: i32, sidebar: i32)
     let s = |v: i32| util::scale(c.dpi, v);
     let x = sidebar + s(4);
     let total = (width - x - s(4)).max(1);
-    let gap = s(4);
+    // Keep this in sync with `UiState::layout_content`: the 8px DPI-scaled gap is the splitter
+    // grab area, and single-pane modes move the hidden pane to a 0x0 rect so no line remains.
+    let gap = s(8);
     match c.mode {
         ViewMode::Edit => unsafe {
             util::move_child(c.edit, x, top + s(4), total, height - s(8));
@@ -352,14 +351,16 @@ fn layout_content_ui(c: Chrome, width: i32, top: i32, height: i32, sidebar: i32)
             util::move_child(c.edit, 0, 0, 0, 0);
         },
         ViewMode::Split => {
-            let half = ((total - gap) / 2).max(1);
+            let available = (total - gap).max(1);
+            let min_panel = s(180).min((available / 2).max(1));
+            let editor = (available / 2).max(min_panel).min(available - min_panel);
             unsafe {
-                util::move_child(c.edit, x, top + s(4), half, height - s(8));
+                util::move_child(c.edit, x, top + s(4), editor, height - s(8));
                 util::move_child(
                     c.preview,
-                    x + half + gap,
+                    x + editor + gap,
                     top + s(4),
-                    total - half - gap,
+                    total - editor - gap,
                     height - s(8),
                 );
             }
@@ -525,7 +526,6 @@ pub(super) struct UiState {
     preview: HWND,
     search_field: HWND,
     status: HWND,
-    open_button: HWND,
     new_button: HWND,
     edit_mode_button: HWND,
     split_mode_button: HWND,
@@ -588,7 +588,6 @@ impl UiState {
         let status = unsafe { util::static_text(hwnd, "就绪", ID_STATUS, font) };
         let buttons = unsafe {
             (
-                util::button(hwnd, "打开", ID_OPEN, font),
                 util::button(hwnd, "新建", ID_NEW_ROOT, font),
                 util::button(hwnd, "编辑", ID_MODE_EDIT, font),
                 util::button(hwnd, "分栏", ID_MODE_SPLIT, font),
@@ -599,7 +598,7 @@ impl UiState {
                 util::button(hwnd, "设置", ID_SETTINGS, font),
             )
         };
-        unsafe { util::enable(buttons.5, false) };
+        unsafe { util::enable(buttons.4, false) };
         let (menu, accel) = unsafe { install_menu(hwnd) };
         unsafe { apply_dark_mode(hwnd) };
 
@@ -619,15 +618,14 @@ impl UiState {
             preview: edit_views.preview,
             search_field,
             status,
-            open_button: buttons.0,
-            new_button: buttons.1,
-            edit_mode_button: buttons.2,
-            split_mode_button: buttons.3,
-            preview_mode_button: buttons.4,
-            save_button: buttons.5,
-            mcp_button: buttons.6,
-            bots_button: buttons.7,
-            settings_button: buttons.8,
+            new_button: buttons.0,
+            edit_mode_button: buttons.1,
+            split_mode_button: buttons.2,
+            preview_mode_button: buttons.3,
+            save_button: buttons.4,
+            mcp_button: buttons.5,
+            bots_button: buttons.6,
+            settings_button: buttons.7,
             root: None,
             nodes: HashMap::new(),
             home_to_group: HashMap::new(),
@@ -668,14 +666,7 @@ impl UiState {
 
     fn outline_label(&self, id: i64) -> String {
         match self.nodes.get(&id) {
-            Some(node) if node.kind == "group" => {
-                if node.index_id.is_some() {
-                    format!("▸ {}  ·  首页", node.name)
-                } else {
-                    format!("▸ {}", node.name)
-                }
-            }
-            Some(node) => node.name.clone(),
+            Some(node) => display_node_name(&node.name).to_string(),
             None => String::new(),
         }
     }
@@ -793,16 +784,15 @@ impl UiState {
         let content_height = (height - top - status_height).max(1);
         let sidebar_width = s(250);
         unsafe {
-            util::move_child(self.open_button, s(10), s(8), s(48), s(28));
-            util::move_child(self.new_button, s(64), s(8), s(48), s(28));
-            util::move_child(self.search_field, s(118), s(8), s(180), s(28));
-            util::move_child(self.edit_mode_button, s(304), s(8), s(46), s(28));
-            util::move_child(self.split_mode_button, s(354), s(8), s(46), s(28));
-            util::move_child(self.preview_mode_button, s(404), s(8), s(46), s(28));
-            util::move_child(self.save_button, s(458), s(8), s(48), s(28));
-            util::move_child(self.mcp_button, s(512), s(8), s(150), s(28));
-            util::move_child(self.bots_button, s(668), s(8), s(84), s(28));
-            util::move_child(self.settings_button, s(756), s(8), s(48), s(28));
+            util::move_child(self.new_button, s(10), s(8), s(48), s(28));
+            util::move_child(self.search_field, s(64), s(8), s(180), s(28));
+            util::move_child(self.edit_mode_button, s(250), s(8), s(46), s(28));
+            util::move_child(self.split_mode_button, s(300), s(8), s(46), s(28));
+            util::move_child(self.preview_mode_button, s(350), s(8), s(46), s(28));
+            util::move_child(self.save_button, s(402), s(8), s(48), s(28));
+            util::move_child(self.mcp_button, s(456), s(8), s(150), s(28));
+            util::move_child(self.bots_button, s(614), s(8), s(84), s(28));
+            util::move_child(self.settings_button, s(704), s(8), s(48), s(28));
             util::move_child(
                 self.status,
                 s(8),
@@ -833,7 +823,9 @@ impl UiState {
         let s = |v: i32| util::scale(dpi, v);
         let x = sidebar + s(4);
         let total = (width - x - s(4)).max(1);
-        let gap = s(4);
+        // The splitter gap is the grab area; keep it DPI-scaled and never leave a zero-width
+        // divider in single-pane modes (the hidden pane is moved to a 0x0 rect).
+        let gap = s(8);
         match self.mode {
             ViewMode::Edit => unsafe {
                 util::move_child(self.edit, x, top + s(4), total, height - s(8));
@@ -844,14 +836,16 @@ impl UiState {
                 util::move_child(self.edit, 0, 0, 0, 0);
             },
             ViewMode::Split => {
-                let half = ((total - gap) / 2).max(1);
+                let available = (total - gap).max(1);
+                let min_panel = s(180).min((available / 2).max(1));
+                let editor = (available / 2).max(min_panel).min(available - min_panel);
                 unsafe {
-                    util::move_child(self.edit, x, top + s(4), half, height - s(8));
+                    util::move_child(self.edit, x, top + s(4), editor, height - s(8));
                     util::move_child(
                         self.preview,
-                        x + half + gap,
+                        x + editor + gap,
                         top + s(4),
-                        total - half - gap,
+                        total - editor - gap,
                         height - s(8),
                     );
                 }
@@ -901,7 +895,6 @@ impl UiState {
             self.list,
             self.search_field,
             self.status,
-            self.open_button,
             self.new_button,
             self.edit_mode_button,
             self.split_mode_button,
@@ -1210,7 +1203,6 @@ unsafe fn install_menu(hwnd: HWND) -> (HMENU, HACCEL) {
     let menu = unsafe { CreateMenu() }.unwrap_or_default();
     let file = unsafe { CreatePopupMenu() }.unwrap_or_default();
     unsafe {
-        append_item(file, ID_OPEN, "打开目录…\tCtrl+O");
         append_item(file, ID_NEW_ROOT, "新建页面…\tCtrl+N");
         append_item(file, ID_SAVE, "保存\tCtrl+S");
         let _ = AppendMenuW(file, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
@@ -1253,11 +1245,6 @@ unsafe fn install_menu(hwnd: HWND) -> (HMENU, HACCEL) {
 
     let mods = ACCEL_VIRT_FLAGS(FVIRTKEY.0 | FCONTROL.0);
     let accelerators = [
-        ACCEL {
-            fVirt: mods,
-            key: b'O' as u16,
-            cmd: ID_OPEN,
-        },
         ACCEL {
             fVirt: mods,
             key: b'N' as u16,
@@ -1457,7 +1444,6 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
         return;
     }
     match id {
-        ID_OPEN => unsafe { choose_root(hwnd) },
         ID_NEW_ROOT => unsafe { prompt_new_root(hwnd) },
         ID_SAVE => {
             save_current_now();
@@ -1514,10 +1500,6 @@ fn recreate_font_now(dpi: u32) {
 /// Menu / context-menu action dispatcher. Runs outside any state borrow for dialog work.
 pub(super) fn action_from_menu(id: u16) {
     match id {
-        ID_OPEN => {
-            let hwnd = with_state(|s| s.hwnd).unwrap_or_default();
-            unsafe { choose_root(hwnd) };
-        }
         ID_NEW_ROOT => {
             let hwnd = with_state(|s| s.hwnd).unwrap_or_default();
             unsafe { prompt_new_root(hwnd) };
@@ -1654,13 +1636,6 @@ fn ask_unsaved(owner: HWND) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEB
     }
 }
 
-unsafe fn choose_root(owner: HWND) {
-    let Some(path) = (unsafe { choose_folder(owner) }) else {
-        return;
-    };
-    send_command(UiCommand::OpenWorkspace(path));
-}
-
 pub(super) unsafe fn choose_folder(owner: HWND) -> Option<PathBuf> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1699,25 +1674,18 @@ unsafe fn prompt_new_root(owner: HWND) {
 
 unsafe fn prompt_new_child(owner: HWND) {
     let selected = selected_node();
-    let (dir, suggestion) = with_state(|s| match selected.and_then(|id| s.nodes.get(&id)) {
-        Some(node) if node.kind == "group" => (
-            node.path.clone().unwrap_or_default(),
-            "child.md".to_string(),
-        ),
-        Some(node) => {
-            let parent = node
-                .path
-                .as_deref()
-                .and_then(|p| p.rsplit_once('/'))
-                .map(|(dir, _)| dir.to_string())
-                .unwrap_or_default();
-            (parent, "child.md".to_string())
-        }
-        None => (String::new(), "untitled.md".to_string()),
+    let dir = with_state(|s| {
+        let node = selected.and_then(|id| s.nodes.get(&id))?;
+        Some(child_page_dir(
+            node.kind,
+            node.path.as_deref().unwrap_or(&node.name),
+        ))
     })
-    .unwrap_or((String::new(), "untitled.md".to_string()));
-    let Some(name) = (unsafe { prompt_text(owner, "添加子页面", "文件名", &suggestion) })
-    else {
+    .flatten()
+    .unwrap_or_default();
+    let Some(name) = (unsafe {
+        prompt_text(owner, "添加子页面", "页面名称（自动补 .md）", "child")
+    }) else {
         return;
     };
     let name = normalize_md_path(&name);
@@ -1742,9 +1710,8 @@ unsafe fn prompt_same_name_home() {
             }));
         }
         let dir = node.path.clone()?;
-        let leaf = dir.rsplit('/').next().unwrap_or(&dir);
         Some(Ok(UiCommand::CreatePage {
-            rel_path: format!("{dir}/{leaf}.md"),
+            rel_path: group_home_page_path(&dir),
         }))
     })
     .flatten();

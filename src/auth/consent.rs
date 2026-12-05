@@ -80,7 +80,15 @@ pub struct ConsentStatus {
 #[derive(Debug, Clone)]
 pub enum ConsentEvent {
     Requested(ConsentRequest),
-    Resolved { consent_id: String, granted: bool },
+    Resolved {
+        consent_id: String,
+        granted: bool,
+    },
+    /// A bot's OAuth token set changed (issued, rotated or revoked). The native management
+    /// window must refresh its list instead of waiting for the next manual reload.
+    BotTokensChanged {
+        bot_id: i64,
+    },
 }
 
 /// In-memory pending-consent registry (5-minute TTL) plus wake-up broadcast.
@@ -185,6 +193,11 @@ impl ConsentRegistry {
     pub fn remove(&self, consent_id: &str) {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(consent_id);
+    }
+
+    /// Notify the native layer that a bot's OAuth token set changed.
+    pub fn notify_bot_tokens_changed(&self, bot_id: i64) {
+        let _ = self.events.send(ConsentEvent::BotTokensChanged { bot_id });
     }
 }
 

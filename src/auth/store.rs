@@ -98,6 +98,8 @@ pub struct OauthTokenRow {
     pub family_id: String,
     pub bot_id: i64,
     pub client_id: String,
+    /// Client display name from `oauth_clients`; `None` if the registration has been removed.
+    pub client_name: Option<String>,
     pub bot_name: String,
     pub bot_disabled: bool,
     pub access_expires_at: i64,
@@ -865,8 +867,10 @@ CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
         format!(
             "SELECT t.id, t.family_id, t.bot_id, t.client_id, b.name, b.disabled,
                     t.access_expires_at, t.refresh_expires_at, t.refresh_used_at,
-                    t.revoked_at, t.last_used_at
-             FROM oauth_tokens t JOIN bots b ON b.id = t.bot_id
+                    t.revoked_at, t.last_used_at, c.client_name
+             FROM oauth_tokens t
+             JOIN bots b ON b.id = t.bot_id
+             LEFT JOIN oauth_clients c ON c.client_id = t.client_id
              WHERE {where_clause}"
         )
     }
@@ -877,6 +881,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
             family_id: row.get(1)?,
             bot_id: row.get(2)?,
             client_id: row.get(3)?,
+            client_name: row.get(11)?,
             bot_name: row.get(4)?,
             bot_disabled: row.get::<_, i64>(5)? != 0,
             access_expires_at: row.get(6)?,

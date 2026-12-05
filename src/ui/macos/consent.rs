@@ -13,8 +13,9 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSButton, NSButtonType, NSColor, NSComboBox,
-    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSPopUpButton, NSTableView,
-    NSTableViewDataSource, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSControlStateValueOff, NSControlStateValueOn, NSFloatingWindowLevel, NSFont, NSPopUpButton,
+    NSTableView, NSTableViewDataSource, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize, NSString};
 
@@ -30,6 +31,7 @@ thread_local! {
 struct ConsentState {
     window: Retained<NSWindow>,
     _target: Retained<ConsentTarget>,
+    _window_delegate: Retained<ConsentWindowDelegate>,
     data: ConsentPromptData,
     pending_rules: Vec<AclRule>,
     mode_popup: Retained<NSPopUpButton>,
@@ -56,16 +58,42 @@ fn with_consent_mut<R>(f: impl FnOnce(&mut ConsentState) -> R) -> Option<R> {
 pub fn show(data: ConsentPromptData) {
     let mtm = MainThreadMarker::new().expect("consent dialog must be opened on the main thread");
     // Replace any stale dialog with the newest request.
-    CONSENT.with(|cell| *cell.borrow_mut() = None);
+    dismiss_consent_window();
     let Some(state) = ConsentState::build(mtm, data) else {
         return;
     };
-    state.window.makeKeyAndOrderFront(None);
-    NSApplication::sharedApplication(mtm).activate();
+    state.window.setLevel(NSFloatingWindowLevel);
+    state.window.setHidesOnDeactivate(false);
+    state.window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
     CONSENT.with(|cell| *cell.borrow_mut() = Some(state));
-    // Best effort: bring the security prompt in front of every other window.
-    if let Some(window) = with_consent(|state| state.window.clone()) {
-        window.makeKeyAndOrderFront(None);
+    raise_consent_window(&mtm);
+}
+
+/// Raise the consent window above everything and activate the app, so a background OAuth request
+/// cannot be hidden behind the browser that initiated it.
+fn raise_consent_window(mtm: &MainThreadMarker) {
+    let Some(window) = with_consent(|state| state.window.clone()) else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(*mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    app.activate();
+    window.orderFrontRegardless();
+    window.makeKeyAndOrderFront(None);
+}
+
+/// Close and release the current consent window. The state is taken out under a short borrow;
+/// AppKit calls happen only after that borrow has been released.
+pub fn dismiss_consent_window() {
+    let state = CONSENT.with(|cell| cell.borrow_mut().take());
+    if let Some(state) = state {
+        state.window.setDelegate(None);
+        state.window.orderOut(None);
+        state.window.close();
     }
 }
 
@@ -90,6 +118,10 @@ impl ConsentState {
         ));
         window.setContentView(Some(&content));
         let target = ConsentTarget::new(mtm);
+        let window_delegate = ConsentWindowDelegate::new(mtm);
+        let delegate_ref: &ProtocolObject<dyn NSWindowDelegate> =
+            ProtocolObject::from_ref(&*window_delegate);
+        window.setDelegate(Some(delegate_ref));
 
         let heading = label(
             mtm,
@@ -251,6 +283,7 @@ impl ConsentState {
         let mut state = Self {
             window,
             _target: target,
+            _window_delegate: window_delegate,
             data,
             pending_rules: Vec::new(),
             mode_popup,
@@ -528,7 +561,7 @@ fn approve() {
         };
         // Echo exactly what is shown; untouched existing rules are preserved.
         resolve_consent(consent_id, true, UiBotChoice::Existing(bot_id), pending);
-        CONSENT.with(|cell| *cell.borrow_mut() = None);
+        dismiss_consent_window();
         return;
     }
     let name = name_field.stringValue().to_string();
@@ -550,7 +583,7 @@ fn approve() {
         },
         pending,
     );
-    CONSENT.with(|cell| *cell.borrow_mut() = None);
+    dismiss_consent_window();
 }
 
 fn reject() {
@@ -565,7 +598,36 @@ fn reject() {
             },
             Vec::new(),
         );
-        CONSENT.with(|cell| *cell.borrow_mut() = None);
+    }
+    dismiss_consent_window();
+}
+
+define_class!(
+    #[unsafe(super = objc2_foundation::NSObject)]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = EmptyIvars]
+    #[name = "YaniaConsentWindowDelegate"]
+    struct ConsentWindowDelegate;
+
+    unsafe impl NSObjectProtocol for ConsentWindowDelegate {}
+
+    unsafe impl NSWindowDelegate for ConsentWindowDelegate {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            // Red-X is equivalent to rejecting the request; the `CONSENT.is_some()` guard plus
+            // `setDelegate(None)` in `dismiss_consent_window` prevents recursive close callbacks.
+            if CONSENT.with(|cell| cell.borrow().is_some()) {
+                reject();
+            }
+            true
+        }
+    }
+);
+
+impl ConsentWindowDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(EmptyIvars);
+        unsafe { msg_send![super(this), init] }
     }
 }
 
