@@ -1,0 +1,37 @@
+# Yania 桌面应用配置示例（复制到 <config_dir>/yania/config.toml）
+# 相对路径一律锚定本配置文件所在目录；支持 ~ 展开。
+# 优先级：CLI 参数 > 环境变量 > 配置文件 > 内置默认值。
+
+# 默认打开的 Markdown 知识库目录（GUI 首次启动若未配置则弹出系统文件夹选择框）
+# root = "~/Notes"
+
+[mcp]
+# App 启动时自动拉起回环 MCP + OAuth 2.1 服务
+auto_start = true
+# 仅允许回环地址（127.0.0.1 / ::1）；非回环配置直接报错拒绝启动
+bind = "127.0.0.1:3920"
+# 默认强鉴权（要求 Bot SK 或 OAuth 2.1 Access Token）；仅本地调试可显式关闭
+require_auth = true
+json_response = true
+access_token_ttl_secs = 900
+# OAuth refresh token 有效期（秒），默认 30 天
+refresh_token_ttl_secs = 2592000
+max_oauth_clients = 128
+
+[embedder]
+kind = "local"
+model = "bge-small-zh-v1.5"
+threads = 2
+
+[chunking]
+max_chars = 1200
+overlap_chars = 150
+
+[watch]
+debounce_ms = 400
+
+[index]
+optimize_commit_threshold = 50
+optimize_idle_secs = 300
+vector_index_min_rows = 10000
+vector_index_kind = "ivf_pq"
