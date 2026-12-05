@@ -328,7 +328,7 @@ require anything on this development machine beyond `git`).
 ### CI — `.github/workflows/ci.yml`
 
 - Trigger: `push` to `main`, `pull_request` to `main`, `workflow_dispatch`.
-- Matrix: `macos-14` and `windows-latest`.
+- Matrix: `macos-latest` and `windows-latest`.
 - Steps: Rust + `rustfmt`, `protoc`, cargo cache, `cargo fmt --all -- --check`,
   `cargo check --all-targets --no-default-features --locked`,
   `cargo test --no-default-features --locked`.
@@ -344,9 +344,9 @@ require anything on this development machine beyond `git`).
 
   | Leg | Runner | Target | Features | Notes |
   | --- | --- | --- | --- | --- |
-  | macOS Apple Silicon | `macos-14` | `aarch64-apple-darwin` | default (`local-embedder`) | unit tests + `.app` bundle (ad-hoc signed) |
-  | macOS Intel | `macos-14` | `x86_64-apple-darwin` | `--no-default-features --features remote-embedder` | remote `/v1/embeddings` service instead of the embedded ONNX embedder (see note below); `.app` bundle |
-  | Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | default (`local-embedder`) | unit tests + `.zip` |
+  | macOS Apple Silicon | `macos-latest` | `aarch64-apple-darwin` | default (`local-embedder`) | `.app` bundle (ad-hoc signed) |
+  | macOS Intel | `macos-latest` | `x86_64-apple-darwin` | `--no-default-features --features remote-embedder` | remote `/v1/embeddings` service instead of the embedded ONNX embedder (see note below); `.app` bundle |
+  | Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | default (`local-embedder`) | `.zip` |
 
   `ort-sys` (used by `fastembed`) ships no prebuilt `x86_64-apple-darwin` binaries — the
   `x64-osx` static link would require a from-source ONNX Runtime build. The macOS Intel bundle is

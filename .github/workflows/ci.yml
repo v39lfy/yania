@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         runner:
-          - macos-14
+          - macos-latest
           - windows-latest
     steps:
       - name: Checkout
@@ -43,6 +43,8 @@ jobs:
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-${{ matrix.runner }}"
 
       - name: Format check
         run: cargo fmt --all -- --check
