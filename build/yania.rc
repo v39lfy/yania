@@ -1,0 +1,6 @@
+// Minimal Win32 resource script: embed the application icon (resource ID 1).
+// The relative path resolves from this file's directory (build/): ../assets/yania.ico.
+// `build.rs` invokes rc.exe with that directory as the working directory, so the path
+// resolves identically whether rc.exe anchors relative paths at the .rc file or at the
+// process working directory.
+1 ICON "../assets/yania.ico"

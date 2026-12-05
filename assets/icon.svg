@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Full-bleed warm honey-gold to amber-yellow background -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F9CF48"/>
+      <stop offset="50%" stop-color="#F0AE1E"/>
+      <stop offset="100%" stop-color="#DA8809"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="50%" cy="24%" r="60%">
+      <stop offset="0%" stop-color="#FFF5C4" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#F0AE1E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Front open pages: crisp pure white with subtle natural curvature shading toward the center fold -->
+    <linearGradient id="pageLeft" x1="0.1" y1="0.05" x2="1" y2="0.65">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="76%" stop-color="#FFFEFB"/>
+      <stop offset="100%" stop-color="#F9EED4"/>
+    </linearGradient>
+    <linearGradient id="pageRight" x1="0.9" y1="0.05" x2="0" y2="0.65">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="76%" stop-color="#FFFEFB"/>
+      <stop offset="100%" stop-color="#F9EED4"/>
+    </linearGradient>
+
+    <!-- Second page layer (tactile open-book page thickness) -->
+    <linearGradient id="midStack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFF8E6" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#FCE8B8" stop-opacity="0.86"/>
+    </linearGradient>
+
+    <!-- Bottom thick page edge / cover depth -->
+    <linearGradient id="baseStack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFF0CC" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#F4CF7B" stop-opacity="0.52"/>
+    </linearGradient>
+
+    <!-- Soft warm Apple-style drop shadows -->
+    <filter id="bookShadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#874500" flood-opacity="0.28"/>
+    </filter>
+    <filter id="pageLift" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#B06200" flood-opacity="0.16"/>
+    </filter>
+    <filter id="sparkleShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#964F00" flood-opacity="0.24"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed square yellow background (no border, no rounded frame) -->
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#topGlow)"/>
+
+  <!-- 100% Bilaterally Symmetrical Layered Open Book (thick pages, soft curves, natural Y fold) -->
+  <g filter="url(#bookShadow)">
+    <!-- Layer 3: Bottom-most thick book base / outer page block -->
+    <path fill="url(#baseStack)" d="
+      M 512,608
+      C 452,556 356,530 228,524
+      C 200,523 180,544 182,572
+      L 192,704
+      C 194,736 218,760 250,762
+      C 356,768 432,792 478,832
+      C 490,842 500,848 512,848
+      C 524,848 534,842 546,832
+      C 592,792 668,768 774,762
+      C 806,760 830,736 832,704
+      L 842,572
+      C 844,544 824,523 796,524
+      C 668,530 572,556 512,608
+      Z"/>
+
+    <!-- Layer 2: Middle page stack (clear tactile turning-page thickness underneath) -->
+    <path fill="url(#midStack)" d="
+      M 512,580
+      C 456,520 364,486 244,478
+      C 216,476 196,498 198,526
+      L 208,668
+      C 210,700 234,724 266,726
+      C 368,734 440,762 482,806
+      C 492,816 501,822 512,822
+      C 523,822 532,816 542,806
+      C 584,762 656,734 758,726
+      C 790,724 814,700 816,668
+      L 826,526
+      C 828,498 808,476 780,478
+      C 660,486 568,520 512,580
+      Z"/>
+
+    <!-- Layer 1: Top front open pages (mirrored across x = 512, with a sleek Y-like central crease gap) -->
+    <g filter="url(#pageLift)">
+      <!-- Left front page -->
+      <path fill="url(#pageLeft)" d="
+        M 503,564
+        C 458,486 376,440 268,428
+        C 238,425 216,448 218,478
+        L 228,626
+        C 230,658 254,682 286,686
+        C 382,696 448,728 486,778
+        C 494,788 503,784 503,772
+        Z"/>
+
+      <!-- Right front page (exact horizontal mirror of left page across x = 512) -->
+      <path fill="url(#pageRight)" d="
+        M 521,564
+        C 566,486 648,440 756,428
+        C 786,425 808,448 806,478
+        L 796,626
+        C 794,658 770,682 738,686
+        C 642,696 576,728 538,778
+        C 530,788 521,784 521,772
+        Z"/>
+    </g>
+  </g>
+
+  <!-- Rising Soft Rounded Sparkles Emerging from the Open Book (100% bilaterally symmetric) -->
+  <g filter="url(#sparkleShadow)" fill="#FFFFFF">
+    <!-- Hero top sparkle (centered at 512, 232) -->
+    <path d="
+      M 512,154
+      C 521,154 526,196 537,207
+      C 548,218 590,223 590,232
+      C 590,241 548,246 537,257
+      C 526,268 521,310 512,310
+      C 503,310 498,268 487,257
+      C 476,246 434,241 434,232
+      C 434,223 476,218 487,207
+      C 498,196 503,154 512,154
+      Z"/>
+
+    <!-- Left rising wing sparkle (centered at 378, 326) -->
+    <path d="
+      M 378,276
+      C 384,276 387,303 394,310
+      C 401,317 428,320 428,326
+      C 428,332 401,335 394,342
+      C 387,349 384,376 378,376
+      C 372,376 369,349 362,342
+      C 355,335 328,332 328,326
+      C 328,320 355,317 362,310
+      C 369,303 372,276 378,276
+      Z"/>
+
+    <!-- Right rising wing sparkle (exact mirror at 646, 326) -->
+    <path d="
+      M 646,276
+      C 652,276 655,303 662,310
+      C 669,317 696,320 696,326
+      C 696,332 669,335 662,342
+      C 655,349 652,376 646,376
+      C 640,376 637,349 630,342
+      C 623,335 596,332 596,326
+      C 596,320 623,317 630,310
+      C 637,303 640,276 646,276
+      Z"/>
+
+    <!-- Small emerging center sparkle right above the open book V-notch (centered at 512, 408) -->
+    <path d="
+      M 512,370
+      C 517,370 519,390 525,395
+      C 530,401 550,403 550,408
+      C 550,413 530,415 525,421
+      C 519,426 517,446 512,446
+      C 507,446 505,426 499,421
+      C 494,415 474,413 474,408
+      C 474,403 494,401 499,395
+      C 505,390 507,370 512,370
+      Z"/>
+
+    <!-- Subtle symmetric floating light motes -->
+    <circle cx="424" cy="204" r="11" opacity="0.90"/>
+    <circle cx="600" cy="204" r="11" opacity="0.90"/>
+  </g>
+</svg>

@@ -2,6 +2,10 @@
 /target
 **/*.rs.bk
 
+# Release packaging output
+/dist
+/Yania.app
+
 # Yania local runtime data & config
 .yania/
 config.toml

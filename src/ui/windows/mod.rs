@@ -152,6 +152,12 @@ pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
         let instance = GetModuleHandleW(None)
             .map_err(|e| YaniaError::Internal(format!("GetModuleHandleW failed: {e}")))?;
         let instance = HINSTANCE(instance.0);
+        // Prefer the icon compiled from `build/yania.rc` (resource ID 1 by the executable's
+        // module); fall back to the stock application icon when the resource is absent (e.g.
+        // an `rc.exe`-less build).
+        let app_icon = LoadIconW(Some(instance), windows::core::PCWSTR(1 as *const u16))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default();
         let class = WNDCLASSW {
             style: windows::Win32::UI::WindowsAndMessaging::CS_HREDRAW
                 | windows::Win32::UI::WindowsAndMessaging::CS_VREDRAW,
@@ -159,7 +165,7 @@ pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: util::window_background(),
             lpszMenuName: windows::core::PCWSTR::null(),

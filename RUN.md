@@ -7,10 +7,10 @@ Yania is one Rust binary (`yania`) containing:
 - one-shot/index maintenance (`index`), terminal search (`search`), and a synthetic benchmark
   (`bench`).
 
-> Status: macOS is the primary, locally verified platform. The Windows Win32 code compiles in an
-> isolated type-check harness, but the full crate cross-build and the GUI have **not** been
-> verified on a real Windows machine. Items marked **【需在 Windows 真机验证】** must be checked
-> before claiming Windows support.
+> Status: macOS is the primary, locally verified platform. The Win32 code is compile-verified in
+> an isolated type-check harness on this development machine and in CI on a real Windows MSVC
+> runner (see §9), but the full Win32 GUI has **not** been verified on a real Windows machine.
+> Items marked **【需在 Windows 真机验证】** must be checked before claiming Windows support.
 
 ---
 
@@ -132,8 +132,11 @@ cargo run --release -- --root ~/Notes
 First launch with no `root` in the config opens a folder picker. On macOS, run the raw binary
 (`target/release/yania`) if you want a plain window; a proper bundle is described in §8.
 
-Keyboard shortcuts: `Cmd/Ctrl+O` open root, `Cmd/Ctrl+N` new page, `Cmd/Ctrl+S` save,
-`Cmd/Ctrl+,` settings, `Cmd/Ctrl+1/2/3` edit/split/preview.
+Keyboard shortcuts: `Cmd/Ctrl+N` new page, `Cmd/Ctrl+S` save, `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z`
+undo/redo, `Cmd/Ctrl+X` / `Cmd/Ctrl+C` / `Cmd/Ctrl+V` / `Cmd/Ctrl+A` cut/copy/paste/select-all. On
+Windows, `Ctrl+1/2/3` switches edit/split/preview; on macOS the view switch is the segmented
+toolbar control. **Directory switching (changing the knowledge-base root) is only available in
+the Settings window** — there is no `Cmd/Ctrl+O` shortcut.
 
 ### Desktop behavior notes
 
@@ -249,7 +252,9 @@ Windows **【需在 Windows 真机验证】**:
 
 Known limitation on this development machine: `cargo check --target x86_64-pc-windows-msvc`
 fails while building transitive C code (`zstd-sys` cannot find Windows SDK headers), so only the
-isolated Win32 module type-check has been performed. Do not report a full Windows build as passed.
+isolated Win32 module type-check has been performed locally. **CI on `windows-latest` compiles
+and tests the full crate on a real Windows MSVC runner** (see §9). Do not claim the Win32 GUI is
+verified on real Windows hardware (the 【需在 Windows 真机验证】 items above still must be).
 
 ---
 
@@ -286,9 +291,101 @@ Per-Monitor V2 DPI. Ship `yania.exe` alone; the ONNX runtime is statically linke
 embedder. For an installer, wrap the exe with WiX/Inno Setup and optionally register an “Open with
 Yania” file association. Code-sign the exe before distributing.
 
+### Application icons
+
+The finalized app icon lives under `assets/`:
+
+| File | Role |
+| --- | --- |
+| `assets/icon.svg`, `assets/icon.png` | Source art (1024×1024 PNG) |
+| `assets/AppIcon.icns` | macOS bundle icon — 16/32/128/256/512 px plus `@2x` (10 representations), built with macOS `sips` + `iconutil` |
+| `assets/yania.ico` | Windows icon — 16/24/32/48/64/128/256 px, standard PNG-in-ICO container (built with `sips` + the Python standard library) |
+| `build/yania.rc` | Win32 resource script (`1 ICON "../assets/yania.ico"`), compiled by `build.rs` |
+
+- **macOS**: `.github/scripts/package-macos-app.sh` copies `assets/AppIcon.icns` to
+  `Yania.app/Contents/Resources/AppIcon.icns` and sets `CFBundleIconFile = AppIcon`; it fails
+  early if the icon is missing.
+- **Windows**: in the `target_os == "windows"` branch, `build.rs` locates `rc.exe` (`RC` env var,
+  then `PATH`, then the Windows SDK) and compiles `build/yania.rc` to `$OUT_DIR/yania.res`, which
+  is linked into the binary. `src/ui/windows/mod.rs` loads resource ID `1` from the executable's
+  module and falls back to `IDI_APPLICATION` if the resource is absent (e.g. a build without
+  `rc.exe` — that is a `cargo:warning`, not an error).
+
 ### Notes
 
 - Build artifacts, model caches, and `<root>/.yania` data must not be committed.
 - Release profile uses `lto = "thin"`, `codegen-units = 1`, `strip = true`, `opt-level = "s"`.
 - Logging is stderr-only and controlled by `RUST_LOG` (e.g. `RUST_LOG=debug`); stdio MCP keeps
   stdout clean for JSON-RPC.
+
+---
+
+## 9. CI and releases (GitHub Actions)
+
+Two workflows live in `.github/workflows/` and run on GitHub's hosted runners (they do **not**
+require anything on this development machine beyond `git`).
+
+### CI — `.github/workflows/ci.yml`
+
+- Trigger: `push` to `main`, `pull_request` to `main`, `workflow_dispatch`.
+- Matrix: `macos-14` and `windows-latest`.
+- Steps: Rust + `rustfmt`, `protoc`, cargo cache, `cargo fmt --all -- --check`,
+  `cargo check --all-targets --no-default-features --locked`,
+  `cargo test --no-default-features --locked`.
+- Purpose: on every push to `main`, verify the Win32 modules (`src/ui/windows/*`) and the full
+  crate compile and pass tests on a **real Windows MSVC runner** — not just in the isolated
+  type-check harness used on this development machine.
+
+### Release — `.github/workflows/release.yml`
+
+- Trigger: `push` of a tag matching `v*` (formal release), or `workflow_dispatch` (manual trial
+  run — builds and uploads artifacts but **does not** create a Release).
+- Build matrix and targets:
+
+  | Leg | Runner | Target | Features | Notes |
+  | --- | --- | --- | --- | --- |
+  | macOS Apple Silicon | `macos-14` | `aarch64-apple-darwin` | default (`local-embedder`) | unit tests + `.app` bundle (ad-hoc signed) |
+  | macOS Intel | `macos-14` | `x86_64-apple-darwin` | `--no-default-features --features remote-embedder` | remote `/v1/embeddings` service instead of the embedded ONNX embedder (see note below); `.app` bundle |
+  | Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | default (`local-embedder`) | unit tests + `.zip` |
+
+  `ort-sys` (used by `fastembed`) ships no prebuilt `x86_64-apple-darwin` binaries — the
+  `x64-osx` static link would require a from-source ONNX Runtime build. The macOS Intel bundle is
+  therefore built with `--no-default-features --features remote-embedder`: it uses an external
+  OpenAI-compatible `POST /v1/embeddings` service for vectors (set `[embedder].kind = "remote"`
+  and `[embedder].base_url`), so opening a real workspace still gets vector/hybrid search. A
+  build with no embedder feature at all cannot open a workspace (`build_embedder` errors); this
+  is why Intel ships with `remote-embedder` enabled. Everything else (packaging, signing,
+  zipping) is unchanged.
+
+- Artifacts produced (attached to the Release):
+  - `yania-<version>-macos-arm64.zip` — ad-hoc-signed `Yania.app` (see `.github/scripts/package-macos-app.sh`)
+  - `yania-<version>-macos-x86_64.zip` — same bundle, `remote-embedder` build
+  - `yania-<version>-windows-x86_64.zip` — `yania.exe` + `config.example.toml` + `RUN.md`
+  - `SHA256SUMS.txt` — checksums for every `.zip`
+
+### Cutting a release
+
+```bash
+git tag v0.1.0           # pick a meaningful version (or v0.1.0-rc.1 for a prerelease)
+git push origin v0.1.0
+```
+
+The `Release` workflow then builds the three legs, attaches the zips and `SHA256SUMS.txt` to a
+GitHub Release, and generates release notes. **Prereleases:** if the tag contains a `-`
+(e.g. `v0.1.0-rc.1`, `v0.1.0-beta.1`), the Release is automatically marked as a prerelease.
+
+To try the workflow without publishing a Release, run it manually from the **Actions** tab
+(`Release` → **Run workflow**). It still builds and uploads the artifacts, but the `release`
+job is skipped.
+
+### Verifying an artifact
+
+```bash
+# macOS / Linux / Git Bash
+shasum -a 256 -c SHA256SUMS.txt   # or: sha256sum -c SHA256SUMS.txt on Linux
+
+# Windows PowerShell
+Get-FileHash -Algorithm SHA256 -Path yania-<version>-windows-x86_64.zip
+```
+
+Compare the hash against the line for that file in `SHA256SUMS.txt`.
