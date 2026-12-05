@@ -464,3 +464,74 @@ vector_index_kind = "ivf_pq"
 ### Milestone 4：Windows Win32 原生实现 + 文档与交付验收
 - 实现 `src/ui/windows/*`（Win32 主窗口、`SysTreeView32`、`RICHEDIT50W` + RTF 预览、Bot/ACL/SK/OAuth 原生窗口、OAuth 确认弹窗、设置与 `IFileOpenDialog`、DPI v2 与 DWM Dark Mode）。
 - 完成 `CLAUDE.md` 与 `RUN.md`（含 macOS 与 Windows 原生构建、特性矩阵与打包指南），四特性组合零警告编译与全量离线测试通过后进入交付验收。
+
+---
+
+## 9. 应用内检查更新与一键重启升级规范
+
+### 9.1 设计原则与依赖约束
+- **零外部自动更新框架**：不引入 Sparkle / Squirrel / 第三方更新器 crate，也不引入新的外部依赖。
+- **特性开关复用现有 `reqwest`**：在 `Cargo.toml` 新增 `update-check = ["dep:reqwest"]` 并纳入 `default = ["local-embedder", "update-check"]`；`--no-default-features` 保持 100% 离线纯净，调用检查更新时返回清晰提示“当前构建未启用更新检查”。
+- **单一职责模块**：所有版本解析、GitHub Releases 查询、流式下载、SHA-256 校验与双平台重启替换逻辑均收归 `src/updater.rs`，不侵入引擎或 DAO。
+
+### 9.2 版本源、安全校验与配置
+- **查询端点**：`GET https://api.github.com/repos/{repo}/releases/latest`（默认 `repo = "v39lfy/yania"`，仅查询**正式版**，自动跳过 draft 与 prerelease）。
+  - 请求头必带 `User-Agent: yania/{CARGO_PKG_VERSION}` 与 `Accept: application/vnd.github+json`；
+  - 强超时保护：连接超时 5s、检查请求总超时 10s；下载流读取超时按块防卡死，支持 `CancellationToken` 随时取消；
+  - 公开仓库匿名直拉；同时支持可选环境变量 `YANIA_GITHUB_TOKEN` 或配置 `[update].token` 作为只读 Bearer Token（方便私有仓库联调，公开后留空即可；日志严禁打印 Token）。
+- **SemVer 比较**：手写极简 SemVer 比较器（零新增 crate），当前版本取编译期 `env!("CARGO_PKG_VERSION")`，解析 `v?MAJOR.MINOR.PATCH[-PRERELEASE]`，按数字比较主/次/修订号，且正式版严格大于同号预发布版；仅当远端版本严格大于当前版本时触发提醒。
+- **下载域名白名单与重定向校验**：使用自定义 `reqwest::redirect::Policy`，每一跳必须为 `https://` 且 Host 属于 `github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com` 或 `api.github.com`（防任意域名劫持）。
+- **强制 SHA-256 完整性校验**：
+  - 按当前编译目标精准匹配资产：
+    - `aarch64-apple-darwin` → `yania-{ver}-macos-arm64.dmg`（或以 `-macos-arm64.dmg` 结尾）
+    - `x86_64-apple-darwin` → `yania-{ver}-macos-x86_64.dmg`（或以 `-macos-x86_64.dmg` 结尾）
+    - `x86_64-pc-windows-msvc` → `yania-{ver}-windows-x86_64.msi`（或以 `-windows-x86_64.msi` 结尾）
+  - 同步拉取同 Release 中的 `SHA256SUMS.txt` 并解析该文件对应的 64 位十六进制 SHA-256 摘要；
+  - 流式下载到 `<cache_dir>/updates/<version>/<filename>.part` 并实时计算 `sha2::Sha256`，完成后以常量时间（`subtle::ConstantTimeEq`）比对摘要：
+    - 校验通过 → 原子重命名为 `<filename>`（若本地已存在且校验通过则直接复用缓存，不重复下载）；
+    - 校验失败或缺少 `SHA256SUMS.txt` 条目 → 立即删除 `.part` 并报错终止，绝不安装未校验文件。
+- **配置持久化（`config.toml` `[update]` 段，保存时保留未知键）**：
+  ```toml
+  [update]
+  auto_check = true
+  repo = "v39lfy/yania"
+  check_interval_hours = 24
+  # ignored_version = ""
+  # last_checked_at = 0
+  ```
+
+### 9.3 触发时机与极简原生交互
+- **启动自动静默检查**：GUI 启动后延迟 3 秒在后台执行，遵守 `check_interval_hours`（默认 24 小时）冷却期；网络异常或限流时静默吞掉不弹红错；若命中 `ignored_version` 不弹窗。
+- **手动检查入口**：
+  - 菜单栏：macOS `Yania → 检查更新…` / Windows `帮助 → 检查更新…`；
+  - 「设置」窗口：展示当前版本号（如 `v0.1.0`）、开关「启动时自动检查更新」（默认开）、「检查更新」按钮、内联状态/下载进度文字、下载中可「取消下载」、就绪后展示「立即重启并更新」按钮。
+- **完整两段式原生提醒流**：
+  1. **发现新版本弹窗**（展示当前版本 → 新版本、发布时间与精简更新说明）：
+     - **「立即下载更新」**：后台流式下载并实时在状态栏/设置页显示进度（如 `正在下载 v0.2.0… 18.4 / 48.2 MB (38%)`）；
+     - **「稍后提醒」**；
+     - **「忽略此版本」**（写入 `[update].ignored_version`）。
+  2. **下载并校验完成弹窗**（「新版本 vX.Y.Z 已下载并校验完成，重启即可完成更新」）：
+     - **「立即重启并更新」**：启动独立后台更新助手并触发应用优雅退出（`UiCommand::Shutdown`，确保 SQLite / LanceDB / MCP 刷盘关闭）；
+     - **「稍后手动重启」**（状态栏与设置页保留「重启并安装 vX.Y.Z」入口）。
+
+### 9.4 双平台一键重启安装机制
+- **macOS（`.dmg` → 替换 `.app` → 重启）**：
+  - 通过 `std::env::current_exe()` 检测当前是否运行在 `<dir>/Yania.app/Contents/MacOS/yania`：
+    - **`.app` 形态**：向 `<updates_dir>/apply-update.sh` 写入极简自清理脚本并以脱离进程方式启动（所有路径经 argv 传参，绝不拼接进脚本代码）：
+      1. 等待原进程 PID 优雅退出（上限 30s）；
+      2. `hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt"` 挂载已校验 `.dmg`；
+      3. 验证 `"$mnt/Yania.app/Contents/MacOS/yania"` 存在；
+      4. `ditto "$mnt/Yania.app" "$target_app.new"` → 安全替换（旧包暂移 `$target_app.bak`、新包移入 `$target_app`、成功后删 `.bak`，异常自动回滚恢复 `.bak`），并尝试清除 `com.apple.quarantine`；
+      5. `hdiutil detach "$mnt" -force`；
+      6. `open "$target_app"` 启动新版本并清理临时脚本与 `.dmg`。
+      - 若 `.app` 所在目录不可写（例如需要管理员权限），先提示并自动 `open "$dmg"` 回退到手动拖拽安装。
+    - **裸二进制开发/调试形态（非 `.app`）**：无法自替换 bundle，直接 `open "$dmg"` 挂载镜像并友好提示用户将 `Yania.app` 拖入「应用程序」。
+- **Windows（`.msi` → `msiexec` 覆盖升级 → 重启）**：
+  - 写入 `<updates_dir>\apply-update.ps1` 并以 `CREATE_NO_WINDOW | DETACHED_PROCESS` 脱离启动（参数经命令行安全传递）：
+    1. 等待原进程 PID 优雅退出（上限 30s）；
+    2. 执行 `msiexec.exe /i "<msi>" /passive /norestart`（触发标准 UAC 提权并展示原生进度条，利用相同 `UpgradeCode` 的 `<MajorUpgrade>` 平滑覆盖 `C:\Program Files\Yania`，用户配置与知识库数据不受影响）；
+    3. 安装成功（退出码 `0` 或 `3010`）后重新启动安装目录中的 `yania.exe`（优先原路径存在则用原路径，否则回退 `C:\Program Files\Yania\yania.exe`）；
+    4. 清理临时脚本与已安装的 `.msi`。
+
+### 9.5 发版防呆校验（`.github/workflows/release.yml`）
+- 推送 `vX.Y.Z` Tag 触发 `release.yml` 时，自动校验 `Cargo.toml` 的 `[package].version` 与 Tag 去掉 `v` 前缀后的版本一致，不一致立即失败阻断发版，避免打包出内置版本号滞后的二进制导致更新死循环。
