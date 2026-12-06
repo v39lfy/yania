@@ -1,3 +1,10 @@
+// A release build is a GUI app on Windows: no console window is created when the user double-
+// clicks the Start-menu shortcut. CLI invocations re-attach to the parent console in `main`.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 //! `yania` CLI entry point.
 //!
 //! Subcommands:
@@ -9,6 +16,7 @@
 //! Running without a subcommand launches the native desktop GUI (AppKit on macOS, Win32 on
 //! Windows). The GUI shares the same configuration, index and auth services as the CLI.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -127,14 +135,53 @@ enum Command {
 }
 
 fn main() {
+    // GUI subsystem on Windows release builds: when launched from CMD/PowerShell with CLI
+    // arguments, attach to the parent console so stdout/stderr still work. A bare double-click
+    // from the Start menu passes no arguments and therefore creates no console window.
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    attach_parent_console_for_cli();
+
     if let Err(err) = run() {
         eprintln!("yania: {err}");
         std::process::exit(1);
     }
 }
 
+/// Re-attach to the invoking console when this GUI-subsystem executable was started with CLI
+/// arguments (e.g. `yania.exe serve` from PowerShell).
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn attach_parent_console_for_cli() {
+    if std::env::args_os().nth(1).is_none() {
+        return;
+    }
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Strip macOS LaunchServices process-serial-number arguments (`-psn_0_12345`).
+///
+/// When Finder launches an `.app`, AppKit may append a `-psn_*` argument that predates `NSApplication`
+/// consuming it. `clap` would otherwise reject it as an unknown flag and exit with status 2. The
+/// program name (`argv[0]`) is kept verbatim; every other argument is preserved.
+fn filter_launch_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.into_iter();
+    let mut filtered = Vec::new();
+    if let Some(program) = args.next() {
+        filtered.push(program);
+    }
+    for arg in args {
+        if arg.to_string_lossy().starts_with("-psn_") {
+            continue;
+        }
+        filtered.push(arg);
+    }
+    filtered
+}
+
 fn run() -> Result<()> {
-    let mut cli = Cli::parse();
+    let mut cli = Cli::parse_from(filter_launch_args(std::env::args_os()));
 
     // Logs never touch stdout: stdio MCP reserves it for JSON-RPC frames.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -144,9 +191,7 @@ fn run() -> Result<()> {
         .init();
 
     let Some(command) = cli.command.take() else {
-        let cfg = build_config(&cli, None, None)?;
-        cfg.validate()?;
-        return yania::ui::run_native_app(cfg);
+        return run_gui(&cli);
     };
 
     match command {
@@ -210,33 +255,76 @@ fn run() -> Result<()> {
 // Layered configuration (CLI/env > config file > defaults)
 // ---------------------------------------------------------------------------
 
+/// How strictly the knowledge-base root is resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootPolicy {
+    /// CLI subcommands: fall back to `cwd`, and fail loudly when the directory is unusable.
+    Strict,
+    /// GUI: never assume `cwd`; an unusable root only means "ask the user for a directory".
+    Gui,
+}
+
 fn build_config(
     cli: &Cli,
     bind_override: Option<&str>,
     require_auth_override: Option<bool>,
 ) -> Result<YaniaConfig> {
     let loaded = config::load(cli.config.as_deref())?;
+    let (cfg, _reason) = build_config_from(
+        cli,
+        &loaded,
+        bind_override,
+        require_auth_override,
+        RootPolicy::Strict,
+    )?;
+    Ok(cfg)
+}
+
+/// Resolve the config to bootstrap the native GUI with.
+///
+/// The returned config always builds and validates; an unusable or missing root is represented by
+/// an empty `root` plus a human-readable reason that the UI shows in its workspace picker.
+fn build_gui_config(cli: &Cli, loaded: &LoadedConfig) -> Result<(YaniaConfig, Option<String>)> {
+    build_config_from(cli, loaded, None, None, RootPolicy::Gui)
+}
+
+/// Load the config file and resolve the GUI bootstrap parameters. The explicit `--config` path is
+/// carried through so saving preferences never falls back to the user's default config file.
+fn gui_bootstrap(cli: &Cli) -> Result<(YaniaConfig, PathBuf, Option<String>)> {
+    let loaded = config::load(cli.config.as_deref())?;
+    let config_path = loaded
+        .path
+        .clone()
+        .unwrap_or_else(config::default_config_path);
+    let (cfg, reason) = build_gui_config(cli, &loaded)?;
+    Ok((cfg, config_path, reason))
+}
+
+fn run_gui(cli: &Cli) -> Result<()> {
+    let (cfg, config_path, root_reason) = gui_bootstrap(cli)?;
+    cfg.validate()?;
+    yania::ui::run_native_app(cfg, config_path, root_reason)
+}
+
+fn build_config_from(
+    cli: &Cli,
+    loaded: &LoadedConfig,
+    bind_override: Option<&str>,
+    require_auth_override: Option<bool>,
+    root_policy: RootPolicy,
+) -> Result<(YaniaConfig, Option<String>)> {
     let file = &loaded.config;
 
-    let root = match &cli.root {
-        Some(root) => resolve_cli_path(root),
-        None => file
-            .root
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
-    };
-    if !root.exists() || !root.is_dir() {
-        return Err(YaniaError::InvalidRoot(root));
-    }
-    let canonical_root =
-        std::fs::canonicalize(&root).map_err(|_| YaniaError::InvalidRoot(root.clone()))?;
+    let (canonical_root, root_reason) = resolve_root(cli, loaded, root_policy)?;
 
     let data_dir = match &cli.data_dir {
         Some(dir) => resolve_cli_path(dir),
-        None => config::default_data_dir(&canonical_root),
+        None if !canonical_root.as_os_str().is_empty() => config::default_data_dir(&canonical_root),
+        // No workspace yet: no data directory is written until the user picks a root.
+        None => PathBuf::new(),
     };
 
-    let embedder = build_embedder_config(cli, &loaded)?;
+    let embedder = build_embedder_config(cli, loaded)?;
 
     let mcp_file = file.mcp.clone().unwrap_or_default();
     let bind_str = bind_override
@@ -320,7 +408,126 @@ fn build_config(
         update,
     };
     cfg.validate()?;
-    Ok(cfg)
+    Ok((cfg, root_reason))
+}
+
+/// Resolve the knowledge-base root according to [`RootPolicy`].
+///
+/// `Strict` preserves the historical CLI behaviour. `Gui` never falls back to the process working
+/// directory (Finder sets it to `/`, the MSI shortcut to the read-only install directory); instead
+/// it returns an empty path plus an explanation the UI can display.
+fn resolve_root(
+    cli: &Cli,
+    loaded: &LoadedConfig,
+    root_policy: RootPolicy,
+) -> Result<(PathBuf, Option<String>)> {
+    match root_policy {
+        RootPolicy::Strict => {
+            let root = match &cli.root {
+                Some(root) => resolve_cli_path(root),
+                None => loaded.config.root.clone().unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                }),
+            };
+            if !root.exists() || !root.is_dir() {
+                return Err(YaniaError::InvalidRoot(root));
+            }
+            let canonical_root =
+                std::fs::canonicalize(&root).map_err(|_| YaniaError::InvalidRoot(root.clone()))?;
+            Ok((canonical_root, None))
+        }
+        RootPolicy::Gui => {
+            // An explicit `--root` / `$YANIA_ROOT` is always authoritative, even when unusable.
+            if let Some(raw) = cli.root.as_deref() {
+                if raw.as_os_str().is_empty() {
+                    return Ok((
+                        PathBuf::new(),
+                        Some("指定的知识库目录不可用：路径为空".to_string()),
+                    ));
+                }
+                let candidate = resolve_cli_path(raw);
+                return Ok(match usable_gui_root(&candidate) {
+                    Some(root) => (root, None),
+                    None => (
+                        PathBuf::new(),
+                        Some(format!("指定的知识库目录不可用：{}", candidate.display())),
+                    ),
+                });
+            }
+            if let Some(raw) = loaded.config.root.as_deref() {
+                return Ok(match usable_gui_root(raw) {
+                    Some(root) => (root, None),
+                    None => (
+                        PathBuf::new(),
+                        Some(format!(
+                            "上次的知识库目录已不存在或不可用：{}",
+                            raw.display()
+                        )),
+                    ),
+                });
+            }
+            Ok((
+                PathBuf::new(),
+                Some("首次使用，请选择本地 Markdown 知识库目录".to_string()),
+            ))
+        }
+    }
+}
+
+/// Return the canonical form of a GUI-usable knowledge-base root, or `None` when the path is not a
+/// directory, is a filesystem root (`/`, `C:\`), lies inside an `.app` bundle, or is the
+/// application's own installation directory.
+fn usable_gui_root(path: &Path) -> Option<PathBuf> {
+    if !path.is_dir() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if !canonical.is_dir() || canonical.parent().is_none() {
+        return None;
+    }
+    if is_installation_path(&canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn is_installation_path(canonical: &Path) -> bool {
+    // macOS: never treat anything inside `Yania.app/Contents/...` as a knowledge base.
+    if canonical.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".app")
+    }) {
+        return true;
+    }
+
+    // The directory holding this executable (e.g. `C:\Program Files\Yania` after an MSI install).
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(exe) = std::fs::canonicalize(exe)
+        && let Some(exe_dir) = exe.parent()
+        && !exe_dir.as_os_str().is_empty()
+        && (canonical == exe_dir || canonical.starts_with(exe_dir))
+    {
+        return true;
+    }
+
+    // Windows Program Files trees are read-only for a non-elevated process.
+    #[cfg(target_os = "windows")]
+    {
+        for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Ok(dir) = std::env::var(variable) {
+                let dir = PathBuf::from(dir);
+                if !dir.as_os_str().is_empty() && (canonical == dir || canonical.starts_with(&dir))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 fn build_embedder_config(cli: &Cli, loaded: &LoadedConfig) -> Result<EmbedderConfig> {
@@ -548,3 +755,153 @@ async fn run_bench(
 // Re-export for tests that need to assert the trait is object-safe; also documents the import.
 #[allow(dead_code)]
 fn _assert_object_safe(_: Arc<dyn YaniaDao>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yania::config::FileConfig;
+
+    fn cli(config: Option<PathBuf>, root: Option<PathBuf>) -> Cli {
+        Cli {
+            config,
+            root,
+            data_dir: None,
+            model: None,
+            command: None,
+        }
+    }
+
+    #[test]
+    fn launch_args_drop_psn_serial_numbers() {
+        let filtered = filter_launch_args(vec![
+            OsString::from("/Applications/Yania.app/Contents/MacOS/yania"),
+            OsString::from("-psn_0_12345"),
+        ]);
+        assert_eq!(
+            filtered,
+            vec![OsString::from(
+                "/Applications/Yania.app/Contents/MacOS/yania"
+            )]
+        );
+    }
+
+    #[test]
+    fn launch_args_preserve_subcommands_and_flags() {
+        let filtered = filter_launch_args(vec![
+            OsString::from("yania"),
+            OsString::from("-psn_0_99999"),
+            OsString::from("serve"),
+            OsString::from("--root"),
+            OsString::from("/tmp/notes"),
+            OsString::from("--config"),
+            OsString::from("/tmp/config.toml"),
+        ]);
+        assert_eq!(
+            filtered,
+            vec![
+                OsString::from("yania"),
+                OsString::from("serve"),
+                OsString::from("--root"),
+                OsString::from("/tmp/notes"),
+                OsString::from("--config"),
+                OsString::from("/tmp/config.toml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_args_keep_a_single_program_name() {
+        assert_eq!(
+            filter_launch_args(vec![OsString::from("yania")]),
+            vec![OsString::from("yania")]
+        );
+        assert!(filter_launch_args(Vec::<OsString>::new()).is_empty());
+    }
+
+    #[test]
+    fn gui_missing_config_starts_pending_without_error() {
+        let loaded = LoadedConfig::default();
+        let (cfg, reason) = build_gui_config(&cli(None, None), &loaded).unwrap();
+        assert!(cfg.root.as_os_str().is_empty());
+        assert!(cfg.validate().is_ok());
+        let reason = reason.expect("first use needs a reason");
+        assert!(reason.contains("首次使用"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn gui_missing_root_directory_starts_pending_without_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("deleted-notes");
+        let loaded = LoadedConfig {
+            config: FileConfig {
+                root: Some(missing),
+                ..Default::default()
+            },
+            path: Some(temp.path().join("config.toml")),
+        };
+        let (cfg, reason) = build_gui_config(&cli(None, None), &loaded).unwrap();
+        assert!(cfg.root.as_os_str().is_empty());
+        let reason = reason.expect("a deleted root needs a reason");
+        assert!(reason.contains("不存在"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn gui_filesystem_root_is_rejected() {
+        let loaded = LoadedConfig {
+            config: FileConfig {
+                root: Some(PathBuf::from("/")),
+                ..Default::default()
+            },
+            path: None,
+        };
+        let (cfg, reason) = build_gui_config(&cli(None, None), &loaded).unwrap();
+        assert!(cfg.root.as_os_str().is_empty());
+        let reason = reason.expect("filesystem root needs a reason");
+        assert!(reason.contains("不可用"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn gui_valid_root_is_accepted_but_cwd_is_never_used() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let loaded = LoadedConfig {
+            config: FileConfig {
+                root: Some(notes.clone()),
+                ..Default::default()
+            },
+            path: Some(temp.path().join("config.toml")),
+        };
+        let (cfg, reason) = build_gui_config(&cli(None, None), &loaded).unwrap();
+        assert_eq!(cfg.root, std::fs::canonicalize(notes).unwrap());
+        assert!(reason.is_none());
+    }
+
+    #[test]
+    fn explicit_config_path_is_passed_through_to_the_gui() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("custom-config.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let (cfg, path, _reason) = gui_bootstrap(&cli(Some(config_path.clone()), None)).unwrap();
+        assert_eq!(path, config_path);
+        assert!(cfg.root.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn cli_subcommands_keep_the_strict_root_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let loaded = LoadedConfig {
+            config: FileConfig {
+                root: Some(missing.clone()),
+                ..Default::default()
+            },
+            path: None,
+        };
+        let result = build_config_from(&cli(None, None), &loaded, None, None, RootPolicy::Strict);
+        assert!(
+            matches!(result, Err(YaniaError::InvalidRoot(path)) if path == missing),
+            "CLI mode must still reject a missing root"
+        );
+    }
+}

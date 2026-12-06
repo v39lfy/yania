@@ -170,4 +170,11 @@ jobs:
             dist/*.msi
             dist/SHA256SUMS.txt
           generate_release_notes: true
+          body: |
+            **macOS（.dmg 未公证）**：首次打开若提示“无法验证开发者”或“已损坏”，请运行
+            `xattr -dr com.apple.quarantine /Applications/Yania.app` 后再打开。DMG 内附有
+            `初次打开必读.txt`；首次启动会引导选择本地 Markdown 知识库目录。
+
+            **macOS (unsigned .dmg)**: if macOS reports the developer cannot be verified or the app
+            is damaged, run `xattr -dr com.apple.quarantine /Applications/Yania.app` and reopen it.
           prerelease: ${{ steps.tag.outputs.prerelease }}

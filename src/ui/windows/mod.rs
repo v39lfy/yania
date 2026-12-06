@@ -42,12 +42,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FCONTROL, FVIRTKEY, GWLP_USERDATA, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, HACCEL, HMENU, IDC_ARROW, IDCANCEL, IDI_APPLICATION, IDNO, IDYES,
-    LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_YESNOCANCEL, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetMenu, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateAcceleratorW, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY,
-    WM_SIZE, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_YESNO, MB_YESNOCANCEL, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetMenu,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateAcceleratorW, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NOTIFY, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_SYSMENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyAcceleratorTable, WS_EX_APPWINDOW};
 use windows::core::BOOL;
@@ -129,11 +130,15 @@ pub fn make_notifier(queue: Arc<EventQueue>) -> UiNotifier {
     )
 }
 
-pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
+pub fn run_native_app(
+    initial_config: YaniaConfig,
+    config_path: PathBuf,
+    initial_root_reason: Option<String>,
+) -> Result<()> {
     let auto_start = initial_config.mcp.auto_start;
     let preferred_port = initial_config.mcp.bind.port();
     let auto_check_update = initial_config.update.auto_check;
-    let bg = super::spawn_background(initial_config)?;
+    let bg = super::spawn_background(initial_config, config_path, initial_root_reason)?;
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -206,6 +211,10 @@ pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
         let accel = with_state(|s| s.accel).flatten().unwrap_or_default();
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = font;
+        // The background controller starts before the window exists; a wake posted during that
+        // window is dropped by `make_notifier`. Drain once so startup events (initial workspace or
+        // the "choose a directory" prompt) are never lost.
+        drain_pending();
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             if TranslateAcceleratorW(hwnd, accel, &message) == 0 {
@@ -416,12 +425,10 @@ fn apply_mode_ui(c: Chrome) {
 
 fn title_now() -> String {
     with_state(|s| {
-        let dir = s
-            .root
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Yania".to_string());
+        let dir = match s.root.as_ref().and_then(|p| p.file_name()) {
+            Some(name) => name.to_string_lossy().to_string(),
+            None => "未选择知识库".to_string(),
+        };
         let page = s
             .current
             .as_ref()
@@ -574,6 +581,8 @@ pub(super) struct UiState {
     auto_start: bool,
     preferred_port: u16,
     terminating: bool,
+    /// True while the "pick a knowledge base" prompt is on screen (prevents re-entrant prompts).
+    workspace_prompt_active: bool,
     auto_check_update: bool,
     update_phase: UpdateUiPhase,
     update_version: Option<String>,
@@ -670,6 +679,7 @@ impl UiState {
             auto_start,
             preferred_port,
             terminating: false,
+            workspace_prompt_active: false,
             auto_check_update,
             update_phase: UpdateUiPhase::Idle,
             update_version: None,
@@ -964,6 +974,13 @@ impl UiState {
 
 fn apply_event(event: UiEvent) {
     match event {
+        UiEvent::WorkspaceRequired { reason } => {
+            let text =
+                reason.unwrap_or_else(|| "首次使用，请选择本地 Markdown 知识库目录".to_string());
+            set_status_now(&text, true);
+            update_title_now();
+            prompt_for_workspace(&text);
+        }
         UiEvent::WorkspaceReady { root, .. } => {
             with_state_mut(|s| s.root = Some(root));
             update_title_now();
@@ -1836,6 +1853,42 @@ fn ask_unsaved(owner: HWND) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEB
                 | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
         )
     }
+}
+
+/// Explain why no workspace is open and offer the native folder picker.
+///
+/// Every state borrow is released before `MessageBoxW` / `IFileOpenDialog::Show`, which run their
+/// own modal message loops and can re-enter this window procedure.
+fn prompt_for_workspace(reason: &str) {
+    let already_active =
+        with_state_mut(|s| std::mem::replace(&mut s.workspace_prompt_active, true)).unwrap_or(true);
+    if already_active {
+        return;
+    }
+    let owner = main_window();
+    if owner.0.is_null() {
+        with_state_mut(|s| s.workspace_prompt_active = false);
+        return;
+    }
+
+    let message = format!("{reason}\n\n是否现在选择知识库目录？");
+    let wide_message = util::wide(&message);
+    let wide_title = util::wide("Yania");
+    let response = unsafe {
+        MessageBoxW(
+            Some(owner),
+            util::pwstr(&wide_message),
+            util::pwstr(&wide_title),
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    if response == IDYES
+        && let Some(path) = unsafe { choose_folder(owner) }
+    {
+        send_command(UiCommand::OpenWorkspace(path));
+    }
+
+    with_state_mut(|s| s.workspace_prompt_active = false);
 }
 
 pub(super) unsafe fn choose_folder(owner: HWND) -> Option<PathBuf> {

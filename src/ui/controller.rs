@@ -199,6 +199,8 @@ struct McpTask {
 pub struct AppController {
     config_template: YaniaConfig,
     config_path: PathBuf,
+    /// Why no workspace could be opened at startup (shown by the native workspace picker).
+    initial_root_reason: Option<String>,
     notifier: UiNotifier,
     provider: Arc<dyn WorkspaceProvider>,
     workspace: Option<Workspace>,
@@ -222,6 +224,7 @@ impl AppController {
         Self {
             config_template: initial_config,
             config_path: config::default_config_path(),
+            initial_root_reason: None,
             notifier,
             provider,
             workspace: None,
@@ -239,6 +242,12 @@ impl AppController {
         self
     }
 
+    /// Explain why the initial root is unusable (e.g. "first use" or "the old folder vanished").
+    pub fn with_initial_root_reason(mut self, reason: Option<String>) -> Self {
+        self.initial_root_reason = reason;
+        self
+    }
+
     pub fn notifier(&self) -> &UiNotifier {
         &self.notifier
     }
@@ -252,14 +261,41 @@ impl AppController {
     }
 
     /// Open the initial workspace (called by the platform entry point before the event loop).
+    ///
+    /// A missing or unusable root is not fatal: the controller announces
+    /// [`UiEvent::WorkspaceRequired`] so the native UI can offer a directory picker. An empty root
+    /// is never persisted; preferences are only written once a workspace actually opens.
     pub async fn initialize(&mut self) {
         let root = self.config_template.root.clone();
-        if root.is_dir() {
+        if !root.as_os_str().is_empty() && root.is_dir() {
             let cfg = self.config_for_root(&root);
             self.open_workspace(cfg).await;
-        } else {
-            self.toast(format!("知识库目录不存在: {}", root.display()), true);
+            if self.workspace.is_some() {
+                return;
+            }
+            // The directory exists but could not be opened (permissions, corrupt data, ...).
+            // Fall through to the picker instead of leaving an empty window behind.
+            self.notifier.post(UiEvent::WorkspaceRequired {
+                reason: Some(format!(
+                    "无法打开知识库目录，请重新选择：{}",
+                    root.display()
+                )),
+            });
+            return;
         }
+        let reason = self.initial_root_reason.clone().unwrap_or_else(|| {
+            if root.as_os_str().is_empty() {
+                "首次使用，请选择本地 Markdown 知识库目录".to_string()
+            } else {
+                format!(
+                    "上次的知识库目录已不存在，请重新选择目录：{}",
+                    root.display()
+                )
+            }
+        });
+        self.notifier.post(UiEvent::WorkspaceRequired {
+            reason: Some(reason),
+        });
     }
 
     fn toast(&self, message: impl Into<String>, is_error: bool) {
@@ -1227,6 +1263,123 @@ mod tests {
 
     fn drain(queue: &Arc<EventQueue>) -> Vec<UiEvent> {
         queue.drain()
+    }
+
+    fn controller_with(
+        config: YaniaConfig,
+        config_path: PathBuf,
+    ) -> (AppController, Arc<EventQueue>) {
+        let queue = EventQueue::new();
+        let notifier = UiNotifier::headless(Arc::clone(&queue));
+        let controller = AppController::new(config, notifier, Arc::new(OfflineProvider))
+            .with_config_path(config_path);
+        (controller, queue)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_root_requests_a_workspace_and_never_persists_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = YaniaConfig::with_defaults(
+            PathBuf::new(),
+            temp.path().join("data"),
+            embedder_config(temp.path()),
+        );
+        config.debounce_ms = 0;
+        config.mcp.auto_start = false;
+        config.mcp.bind = "127.0.0.1:0".parse().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let (mut controller, queue) = controller_with(config, config_path.clone());
+        controller = controller.with_initial_root_reason(Some("请选择你的笔记目录".to_string()));
+
+        controller.initialize().await;
+
+        let events = drain(&queue);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                UiEvent::WorkspaceRequired { reason }
+                    if reason.as_deref() == Some("请选择你的笔记目录")
+            )),
+            "initialize must request a workspace, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, UiEvent::WorkspaceReady { .. })),
+            "no workspace can be ready without a root"
+        );
+        assert!(
+            !config_path.exists(),
+            "an empty root must never be written to config.toml"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_root_directory_requests_a_workspace_without_writing_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("deleted-notes");
+        let mut config = YaniaConfig::with_defaults(
+            missing,
+            temp.path().join("data"),
+            embedder_config(temp.path()),
+        );
+        config.debounce_ms = 0;
+        config.mcp.auto_start = false;
+        config.mcp.bind = "127.0.0.1:0".parse().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let (mut controller, queue) = controller_with(config, config_path.clone());
+
+        controller.initialize().await;
+
+        let events = drain(&queue);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                UiEvent::WorkspaceRequired { reason }
+                    if reason.as_deref().is_some_and(|reason| reason.contains("不存在"))
+            )),
+            "a deleted root must ask for a new directory, got {events:?}"
+        );
+        assert!(
+            !config_path.exists(),
+            "an unusable root must never be written to config.toml"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn choosing_a_directory_after_startup_opens_and_persists_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let mut config = YaniaConfig::with_defaults(
+            PathBuf::new(),
+            temp.path().join("data"),
+            embedder_config(temp.path()),
+        );
+        config.debounce_ms = 0;
+        config.mcp.auto_start = false;
+        config.mcp.bind = "127.0.0.1:0".parse().unwrap();
+        let (mut controller, queue) = controller_with(config, config_path.clone());
+        controller.initialize().await;
+        drain(&queue);
+
+        let notes = temp.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        controller
+            .dispatch(UiCommand::OpenWorkspace(notes.clone()))
+            .await;
+
+        let events = drain(&queue);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, UiEvent::WorkspaceReady { .. })),
+            "choosing a directory must open the workspace, got {events:?}"
+        );
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(saved.contains("root"));
+        assert!(saved.contains("notes"));
+
+        finish(&mut controller).await;
     }
 
     async fn finish(controller: &mut AppController) {

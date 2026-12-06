@@ -324,9 +324,29 @@ can be produced with `rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 For release builds, `.github/scripts/package-macos-app.sh <version> <binary-path> <dmg-name>`
 wraps the ad-hoc-signed `Yania.app` in a compressed read-only `.dmg`. It stages a clean
-`dmg-staging/` directory containing the app plus a symlink to `/Applications`, runs the native
-`hdiutil create -format UDZO`, and then deletes the staging directory. Opening the `.dmg` shows
-`Yania.app` next to the `Applications` shortcut, so installing is a simple drag and drop.
+`dmg-staging/` directory containing the app, a symlink to `/Applications`, and a bilingual
+`初次打开必读.txt`, runs the native `hdiutil create -format UDZO`, and then deletes the staging
+directory. Opening the `.dmg` shows `Yania.app` next to the `Applications` shortcut, so installing
+is a simple drag and drop. The `Info.plist` sets `CFBundleInfoDictionaryVersion = 6.0` and
+`LSApplicationCategoryType = public.app-category.productivity`.
+
+**First launch after downloading (Gatekeeper).** The `.dmg` is ad-hoc signed but not notarized, so
+macOS may report “cannot verify the developer” or “is damaged” after the download carries the
+`com.apple.quarantine` attribute. Clear it once with:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Yania.app
+```
+
+Then open Yania normally. The same note is included as `初次打开必读.txt` inside the `.dmg` and in
+the GitHub Release notes.
+
+**No workspace selected yet.** When neither `--root`/`$YANIA_ROOT` nor `config.toml` points at a
+usable folder (first install, or the old folder was deleted/moved), the GUI opens with
+`Yania — 未选择知识库` and a native folder picker instead of exiting. The root is only written to
+the config file after a workspace opens successfully. On Windows the Start-menu shortcut starts the
+GUI without a console window; running `yania.exe serve|index|search|bench` from a terminal attaches
+to that terminal's console instead.
 
 ### Windows **【需在 Windows 真机验证】**
 
@@ -341,8 +361,10 @@ Per-Monitor V2 DPI. The ONNX runtime is statically linked with the local embedde
 `RUN.md` into `C:\Program Files\Yania` by default, creates a
 `Start > All Programs > Yania > Yania` shortcut, lets the user browse to another directory in the
 install wizard, upgrades in place via `MajorUpgrade`, and removes the installed files, shortcut,
-and empty start-menu folder on uninstall. An “Open with Yania” file association can be added
-later. Code-sign the exe before distributing.
+and empty start-menu folder on uninstall. Release builds use the Windows GUI subsystem
+(`windows_subsystem = "windows"`), so the Start-menu shortcut opens the app with no console window;
+CLI subcommands run from a terminal re-attach to that terminal's console with `AttachConsole`.
+An “Open with Yania” file association can be added later. Code-sign the exe before distributing.
 
 ### Application icons
 

@@ -23,9 +23,9 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSControl, NSFont, NSMenu,
-    NSMenuItem, NSModalResponse, NSRectFill, NSSearchField, NSSegmentedControl, NSSplitView,
-    NSSplitViewDelegate, NSTextDelegate, NSTextField, NSTextViewDelegate, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSRectFill, NSSearchField,
+    NSSegmentedControl, NSSplitView, NSSplitViewDelegate, NSTextDelegate, NSTextField,
+    NSTextViewDelegate, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSInteger, NSNotification, NSNumber, NSOperationQueue, NSPoint, NSRect,
@@ -62,7 +62,11 @@ pub fn make_notifier(queue: Arc<EventQueue>) -> UiNotifier {
     )
 }
 
-pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
+pub fn run_native_app(
+    initial_config: YaniaConfig,
+    config_path: PathBuf,
+    initial_root_reason: Option<String>,
+) -> Result<()> {
     let mtm = MainThreadMarker::new().ok_or_else(|| {
         YaniaError::Internal("the native UI must be started from the main thread".into())
     })?;
@@ -70,7 +74,7 @@ pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
     let auto_start = initial_config.mcp.auto_start;
     let preferred_port = initial_config.mcp.bind.port();
     let auto_check_update = initial_config.update.auto_check;
-    let bg = super::spawn_background(initial_config)?;
+    let bg = super::spawn_background(initial_config, config_path, initial_root_reason)?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
@@ -154,12 +158,10 @@ fn with_state_mut_opt<R>(f: impl FnOnce(&mut UiState) -> R) -> Option<R> {
 // ---------------------------------------------------------------------------
 
 fn title_text(s: &UiState) -> String {
-    let dir = s
-        .root
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Yania".to_string());
+    let dir = match s.root.as_ref().and_then(|p| p.file_name()) {
+        Some(name) => name.to_string_lossy().to_string(),
+        None => "未选择知识库".to_string(),
+    };
     let page = s
         .current
         .as_ref()
@@ -433,6 +435,51 @@ fn ask_unsaved_ui(window: &NSWindow) -> NSModalResponse {
     alert.runModal()
 }
 
+/// Explain why no workspace is open and offer an `NSOpenPanel` directory picker.
+///
+/// The state borrow is released (only `Retained` handle copies are taken) before any modal call:
+/// `runModal` pumps the event loop and can re-enter our callbacks. A flag keeps the prompt from
+/// stacking when events arrive while it is already visible.
+fn prompt_for_workspace(reason: Option<String>) {
+    let already_active =
+        with_state_mut_opt(|s| std::mem::replace(&mut s.workspace_prompt_active, true))
+            .unwrap_or(true);
+    if already_active {
+        return;
+    }
+    let window = with_state_opt(|s| s.window.clone());
+    let Some(window) = window else {
+        with_state_mut_opt(|s| s.workspace_prompt_active = false);
+        return;
+    };
+
+    let mtm = MainThreadMarker::from(&*window);
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("请选择知识库目录"));
+    alert.setInformativeText(&NSString::from_str(
+        reason
+            .as_deref()
+            .unwrap_or("首次使用，请选择本地 Markdown 知识库目录"),
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("选择目录…"));
+    alert.addButtonWithTitle(&NSString::from_str("稍后"));
+    if alert.runModal() == NSAlertFirstButtonReturn {
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseDirectories(true);
+        panel.setCanChooseFiles(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setMessage(Some(&NSString::from_str("选择知识库目录")));
+        if panel.runModal() == NSModalResponseOK
+            && let Some(url) = panel.URLs().iter().next()
+            && let Some(path) = url.path()
+        {
+            send_ui(UiCommand::OpenWorkspace(PathBuf::from(path.to_string())));
+        }
+    }
+
+    with_state_mut_opt(|s| s.workspace_prompt_active = false);
+}
+
 pub(crate) fn open_page_or_confirm(id: i64, line: Option<u32>) {
     let dirty = with_state_opt(|s| s.current.as_ref().is_some_and(|c| c.dirty)).unwrap_or(false);
     if dirty {
@@ -465,6 +512,16 @@ fn initiate_shutdown_ui() {
 
 fn apply_event(event: UiEvent) {
     match event {
+        UiEvent::WorkspaceRequired { reason } => {
+            set_status_ui(
+                reason
+                    .as_deref()
+                    .unwrap_or("未选择知识库，请在设置中选择目录"),
+                true,
+            );
+            update_title_ui();
+            prompt_for_workspace(reason);
+        }
         UiEvent::WorkspaceReady { root, .. } => {
             with_state_mut_opt(|s| s.root = Some(root));
             update_title_ui();
@@ -876,6 +933,8 @@ struct UiState {
     auto_start: bool,
     preferred_port: u16,
     terminating: bool,
+    /// True while the "pick a knowledge base" modal is on screen (prevents re-entrant prompts).
+    workspace_prompt_active: bool,
     auto_check_update: bool,
     update_phase: UpdateUiPhase,
     update_version: Option<String>,
@@ -1136,6 +1195,7 @@ impl UiState {
             auto_start,
             preferred_port,
             terminating: false,
+            workspace_prompt_active: false,
             auto_check_update,
             update_phase: UpdateUiPhase::Idle,
             update_version: None,

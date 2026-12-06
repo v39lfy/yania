@@ -348,6 +348,11 @@ pub enum UiCommand {
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
+    /// No usable knowledge-base root was available at startup. The UI should explain why and offer
+    /// a native directory picker; the window stays open even if the user declines.
+    WorkspaceRequired {
+        reason: Option<String>,
+    },
     WorkspaceReady {
         root: PathBuf,
         data_dir: PathBuf,
@@ -497,9 +502,15 @@ impl std::fmt::Debug for UiNotifier {
 /// Launch the native desktop application and run its OS event loop on this (main) thread.
 ///
 /// The background Tokio runtime is created and owned by the platform layer for the lifetime of
-/// the event loop.
-pub fn run_native_app(initial_config: YaniaConfig) -> Result<()> {
-    platform::run_native_app(initial_config)
+/// the event loop. `config_path` is the file preference saves must go to (an explicit
+/// `--config` path when one was given), and `initial_root_reason` explains why no workspace could
+/// be opened yet.
+pub fn run_native_app(
+    initial_config: YaniaConfig,
+    config_path: PathBuf,
+    initial_root_reason: Option<String>,
+) -> Result<()> {
+    platform::run_native_app(initial_config, config_path, initial_root_reason)
 }
 
 /// Shared controller/bootstrap pieces used by each platform entry point.
@@ -511,7 +522,11 @@ pub(crate) struct Background {
     pub notifier: UiNotifier,
 }
 
-pub(crate) fn spawn_background(initial_config: YaniaConfig) -> Result<Background> {
+pub(crate) fn spawn_background(
+    initial_config: YaniaConfig,
+    config_path: PathBuf,
+    initial_root_reason: Option<String>,
+) -> Result<Background> {
     let queue = EventQueue::new();
     let notifier = platform::make_notifier(Arc::clone(&queue));
     let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -525,7 +540,9 @@ pub(crate) fn spawn_background(initial_config: YaniaConfig) -> Result<Background
         initial_config,
         notifier.clone(),
         Arc::new(controller::NativeWorkspaceProvider),
-    );
+    )
+    .with_config_path(config_path)
+    .with_initial_root_reason(initial_root_reason);
     runtime.spawn(controller.run_with_runtime(command_rx));
     Ok(Background {
         runtime,
@@ -548,7 +565,11 @@ mod platform {
         UiNotifier::headless(queue)
     }
 
-    pub fn run_native_app(_initial_config: YaniaConfig) -> Result<()> {
+    pub fn run_native_app(
+        _initial_config: YaniaConfig,
+        _config_path: PathBuf,
+        _initial_root_reason: Option<String>,
+    ) -> Result<()> {
         Err(crate::error::YaniaError::Unsupported(
             "the native desktop UI is implemented for macOS (AppKit) and Windows (Win32) only"
                 .into(),

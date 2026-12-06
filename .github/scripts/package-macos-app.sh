@@ -48,6 +48,10 @@ cat > Yania.app/Contents/Info.plist <<PLIST
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.productivity</string>
   <key>CFBundleShortVersionString</key>
   <string>${version}</string>
   <key>CFBundleVersion</key>
@@ -68,6 +72,26 @@ codesign --force --deep --sign - Yania.app
 mkdir -p dmg-staging
 cp -R Yania.app dmg-staging/
 ln -s /Applications dmg-staging/Applications
+
+# Gatekeeper blocks an ad-hoc-signed DMG downloaded from the internet. Explain the one-line
+# quarantine removal next to the app so a first-time installer is never left guessing.
+cat > "dmg-staging/初次打开必读.txt" <<'README'
+Yania — 初次打开必读 / First Launch
+
+1. 将 Yania.app 拖入右侧的「应用程序 / Applications」文件夹。
+   Drag Yania.app into the Applications folder.
+
+2. 首次打开时，macOS 可能提示「无法验证开发者」或「已损坏」，因为本版本未做 Apple 公证。
+   If macOS says the app cannot be verified or is damaged, the build is simply not notarized.
+
+3. 打开「终端 / Terminal」，运行下面一行，然后再次打开 Yania：
+   Open Terminal, run the following line, then open Yania again:
+
+   xattr -dr com.apple.quarantine /Applications/Yania.app
+
+4. 首次启动会要求选择一个本地 Markdown 知识库目录；选择你自己的笔记文件夹即可。
+   On first launch, choose a local Markdown knowledge-base folder to start indexing.
+README
 
 # Native compressed read-only disk image; no third-party tooling involved.
 hdiutil create \
