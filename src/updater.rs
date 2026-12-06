@@ -195,6 +195,7 @@ pub struct UpdateInfo {
 pub(crate) enum UpdateTarget {
     MacosArm64,
     MacosX86_64,
+    WindowsArm64,
     WindowsX86_64,
 }
 
@@ -203,6 +204,7 @@ impl UpdateTarget {
         match self {
             Self::MacosArm64 => "-macos-arm64.dmg",
             Self::MacosX86_64 => "-macos-x86_64.dmg",
+            Self::WindowsArm64 => "-windows-arm64.msi",
             Self::WindowsX86_64 => "-windows-x86_64.msi",
         }
     }
@@ -217,6 +219,10 @@ pub fn host_asset_suffix() -> Option<&'static str> {
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
         return Some(UpdateTarget::MacosX86_64.suffix());
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        return Some(UpdateTarget::WindowsArm64.suffix());
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
@@ -1227,6 +1233,13 @@ mod tests {
         use tokio::net::TcpListener;
 
         const PAYLOAD: &[u8] = b"yania-update-payload-v0.2.0";
+        // The update checker only accepts the asset matching the host target, so the mock
+        // release has to advertise the platform's real artifact name.
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        const ASSET: &str = "yania-0.2.0-windows-arm64.msi";
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        const ASSET: &str = "yania-0.2.0-windows-x86_64.msi";
+        #[cfg(not(target_os = "windows"))]
         const ASSET: &str = "yania-0.2.0-macos-arm64.dmg";
 
         fn full(
@@ -1421,7 +1434,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), PAYLOAD);
-            assert!(!path.with_extension("dmg.part").exists());
+            assert!(!path.with_file_name(format!("{ASSET}.part")).exists());
             assert!(
                 !progress.lock().unwrap().is_empty(),
                 "streaming reports progress"

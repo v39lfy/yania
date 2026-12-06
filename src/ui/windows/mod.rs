@@ -2292,10 +2292,6 @@ pub(super) fn update_status_text() -> String {
     with_state(|s| s.update_message.clone()).unwrap_or_default()
 }
 
-pub(super) fn update_status_is_error() -> bool {
-    with_state(|s| s.update_is_error).unwrap_or(false)
-}
-
 pub(super) fn current_version_label() -> String {
     format!("当前版本：v{}", crate::updater::current_version_string())
 }
@@ -2366,10 +2362,6 @@ pub(super) fn resolve_consent(
 
 pub(super) fn main_window() -> HWND {
     with_state(|s| s.hwnd).unwrap_or_default()
-}
-
-pub(super) fn set_status(message: &str, is_error: bool) {
-    show_status(message, is_error);
 }
 
 fn normalize_md_path(input: &str) -> String {

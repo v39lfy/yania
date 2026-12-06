@@ -2,13 +2,11 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateFontW, DEFAULT_CHARSET, DeleteObject, FF_DONTCARE,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_BOLD, FW_NORMAL, GetSysColor, GetSysColorBrush,
-    HBRUSH, HFONT, HGDIOBJ,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_BOLD, FW_NORMAL, GetSysColorBrush, HBRUSH,
+    HFONT, HGDIOBJ,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -23,11 +21,10 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_SETCURSEL,
-    CreateWindowExW, ES_AUTOHSCROLL, GetClientRect, GetDlgItem, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MessageBoxW,
-    MoveWindow, PostMessageW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowTextW,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, ES_AUTOHSCROLL, GetClientRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
+    IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MessageBoxW, MoveWindow,
+    SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::PCWSTR;
 
@@ -552,13 +549,6 @@ pub unsafe fn copy_text(owner: HWND, text: &str) -> bool {
     }
 }
 
-pub unsafe fn bring_to_front(hwnd: HWND) {
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-    }
-}
-
 pub unsafe fn enable(hwnd: HWND, enabled: bool) {
     unsafe {
         let _ = EnableWindow(hwnd, enabled);
@@ -569,24 +559,8 @@ pub unsafe fn move_child(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
     let _ = unsafe { MoveWindow(hwnd, x, y, width.max(0), height.max(0), true) };
 }
 
-pub unsafe fn system_color(index: i32) -> COLORREF {
-    unsafe {
-        COLORREF(GetSysColor(windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX(
-            index,
-        )))
-    }
-}
-
 pub unsafe fn window_background() -> HBRUSH {
     unsafe { GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_WINDOW) }
-}
-
-pub fn point_to_isize(point: POINT) -> (isize, isize) {
-    (point.x as isize, point.y as isize)
-}
-
-pub fn lresult(value: isize) -> LRESULT {
-    LRESULT(value)
 }
 
 #[allow(dead_code)]
@@ -602,15 +576,4 @@ pub unsafe fn port_from_field(hwnd: HWND) -> Option<u16> {
         .parse::<u16>()
         .ok()
         .filter(|p| *p > 0)
-}
-
-pub unsafe fn post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
-    let _ = unsafe { PostMessageW(Some(hwnd), message, wparam, lparam) };
-}
-
-pub unsafe fn item_text(hwnd: HWND, id: i32) -> String {
-    match unsafe { GetDlgItem(Some(hwnd), id) } {
-        Ok(control) => unsafe { window_text(control) },
-        Err(_) => String::new(),
-    }
 }

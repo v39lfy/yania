@@ -268,7 +268,13 @@ impl AppController {
     pub async fn initialize(&mut self) {
         let root = self.config_template.root.clone();
         if !root.as_os_str().is_empty() && root.is_dir() {
-            let cfg = self.config_for_root(&root);
+            // Keep an explicitly configured data directory (CLI `--data-dir`); only derive the
+            // per-root default when the bootstrap left it empty.
+            let cfg = if self.config_template.data_dir.as_os_str().is_empty() {
+                self.config_for_root(&root)
+            } else {
+                self.config_template.clone()
+            };
             self.open_workspace(cfg).await;
             if self.workspace.is_some() {
                 return;
@@ -1311,6 +1317,43 @@ mod tests {
         assert!(
             !config_path.exists(),
             "an empty root must never be written to config.toml"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn existing_root_keeps_an_explicitly_configured_data_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let explicit_data = temp.path().join("explicit-data");
+        let mut config = YaniaConfig::with_defaults(
+            root.clone(),
+            explicit_data.clone(),
+            embedder_config(temp.path()),
+        );
+        config.debounce_ms = 0;
+        config.mcp.auto_start = false;
+        config.mcp.bind = "127.0.0.1:0".parse().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let (mut controller, queue) = controller_with(config, config_path);
+
+        controller.initialize().await;
+
+        let events = drain(&queue);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                UiEvent::WorkspaceReady { data_dir, .. } if *data_dir == explicit_data
+            )),
+            "initialize must open the explicit data dir, got {events:?}"
+        );
+        assert!(
+            explicit_data.join("lancedb").is_dir(),
+            "the LanceDB directory must live under the explicit data dir"
+        );
+        assert!(
+            !default_data_dir(&root).exists(),
+            "the per-root default data dir must not be created when --data-dir is set"
         );
     }
 

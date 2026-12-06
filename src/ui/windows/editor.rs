@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor};
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::UI::Controls::RichEdit::{EDITSTREAM, EM_SETBKGNDCOLOR, EM_STREAMIN, SF_RTF};
-use windows::Win32::UI::Controls::{EM_LINEFROMCHAR, EM_SCROLLCARET, EM_SETREADONLY, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETSEL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, ES_WANTRETURN, HMENU,
     SendMessageW, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE, WS_VSCROLL,
@@ -87,36 +87,12 @@ pub unsafe fn build(parent: HWND, font: windows::Win32::Graphics::Gdi::HFONT) ->
     }
 }
 
-pub unsafe fn set_font(edit: HWND, preview: HWND, font: windows::Win32::Graphics::Gdi::HFONT) {
-    for hwnd in [edit, preview] {
-        unsafe {
-            SendMessageW(
-                hwnd,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-        }
-    }
-}
-
 pub unsafe fn text(edit: HWND) -> String {
     unsafe { util::window_text(edit) }
 }
 
 pub unsafe fn set_text(edit: HWND, value: &str) {
     unsafe { util::set_window_text(edit, value) };
-}
-
-pub unsafe fn set_read_only(edit: HWND, read_only: bool) {
-    unsafe {
-        SendMessageW(
-            edit,
-            EM_SETREADONLY,
-            Some(WPARAM(if read_only { 1 } else { 0 })),
-            Some(LPARAM(0)),
-        );
-    }
 }
 
 struct StreamContext {
@@ -201,12 +177,6 @@ pub unsafe fn jump_to_line(edit: HWND, line: u32) {
         );
         SendMessageW(edit, EM_SCROLLCARET, None, None);
     }
-}
-
-/// The RichEdit line index of the caret (used only by diagnostics/tests).
-pub unsafe fn caret_line(edit: HWND) -> i32 {
-    let result = unsafe { SendMessageW(edit, EM_LINEFROMCHAR, Some(WPARAM(usize::MAX)), None) };
-    result.0 as i32
 }
 
 #[allow(dead_code)]

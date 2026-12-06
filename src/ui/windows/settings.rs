@@ -31,7 +31,6 @@ struct SettingsState {
     cancel_download: HWND,
     restart_update: HWND,
     update_status: HWND,
-    font: HFONT,
 }
 
 thread_local! {
@@ -160,7 +159,6 @@ unsafe fn create() {
             cancel_download,
             restart_update,
             update_status,
-            font,
         });
     });
     unsafe {

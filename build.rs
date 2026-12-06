@@ -125,12 +125,45 @@ fn compile_windows_icon(rc_file: &Path) {
     }
 }
 
-/// Locate `rc.exe`: the `RC` environment override, then `PATH`, then the Windows SDK.
+/// Locate `rc.exe`: the `RC` environment override, then the Windows SDK (host architecture
+/// first), then `PATH`.
 fn find_rc_exe() -> Option<PathBuf> {
     if let Some(rc) = std::env::var_os("RC") {
         let path = PathBuf::from(rc);
         if path.is_file() {
             return Some(path);
+        }
+    }
+
+    // Standard Windows SDK layout: <Kits>\10\bin\<version>\<arch>\rc.exe. Prefer the
+    // architecture of the build host (the `rc.exe` we can run natively), then fall back to
+    // the other common host architectures. The newest SDK version wins. A missing default
+    // Kits directory (custom SDK installs) must still reach the `PATH` fallback below.
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(kits) {
+        versions = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        versions.sort();
+        versions.reverse();
+    }
+
+    let host = sdk_arch_dir(std::env::consts::ARCH);
+    let mut architectures: Vec<&str> = Vec::new();
+    for arch in [host, "x64", "arm64", "x86"] {
+        if !architectures.contains(&arch) {
+            architectures.push(arch);
+        }
+    }
+    for version in versions {
+        for arch in &architectures {
+            let candidate = version.join(arch).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
 
@@ -146,18 +179,15 @@ fn find_rc_exe() -> Option<PathBuf> {
         }
     }
 
-    // Standard Windows SDK layout: <Kits>\10\bin\<version>\x64\rc.exe (newest version wins).
-    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let mut versions: Vec<PathBuf> = std::fs::read_dir(kits)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    versions.sort();
-    versions.reverse();
-    versions
-        .into_iter()
-        .map(|version| version.join("x64").join("rc.exe"))
-        .find(|candidate| candidate.is_file())
+    None
+}
+
+/// Map a Rust architecture name to the Windows SDK binary directory name.
+fn sdk_arch_dir(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        "x86" => "x86",
+        _ => "x64",
+    }
 }

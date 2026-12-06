@@ -96,7 +96,6 @@ struct TokenControls {
 
 struct BotState {
     hwnd: HWND,
-    font: HFONT,
     dpi: u32,
     mcp_status: HWND,
     address: HWND,
@@ -281,7 +280,6 @@ unsafe fn create() {
 
     let state = BotState {
         hwnd,
-        font,
         dpi,
         mcp_status,
         address,

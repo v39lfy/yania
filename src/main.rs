@@ -514,12 +514,17 @@ fn is_installation_path(canonical: &Path) -> bool {
     }
 
     // Windows Program Files trees are read-only for a non-elevated process.
+    //
+    // `canonical` comes from `std::fs::canonicalize`, which returns a verbatim path
+    // (`\\?\C:\Program Files\...`), while the environment variables hold a plain path
+    // (`C:\Program Files`). A component-wise `Path::starts_with` compares the `\\?\C:` and
+    // `C:` prefixes and therefore never matches, so normalize both sides first.
     #[cfg(target_os = "windows")]
     {
         for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
             if let Ok(dir) = std::env::var(variable) {
                 let dir = PathBuf::from(dir);
-                if !dir.as_os_str().is_empty() && (canonical == dir || canonical.starts_with(&dir))
+                if !dir.as_os_str().is_empty() && yania::fs::canonical_starts_with(canonical, &dir)
                 {
                     return true;
                 }
@@ -903,5 +908,23 @@ mod tests {
             matches!(result, Err(YaniaError::InvalidRoot(path)) if path == missing),
             "CLI mode must still reject a missing root"
         );
+    }
+
+    /// Windows `canonicalize` returns `\\?\C:\...` while `%ProgramFiles%` is a plain `C:\...`.
+    /// The Program Files guard must normalize both before comparing, otherwise it silently
+    /// never fires outside the executable's own directory.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn installation_path_matches_verbatim_canonical_against_plain_program_files() {
+        let program_files = std::env::var("ProgramFiles").expect("ProgramFiles must be set");
+        let inside = PathBuf::from(format!(
+            r"\\?\{}\Yania\notes",
+            program_files.trim_end_matches('\\')
+        ));
+        assert!(is_installation_path(&inside));
+
+        let temp = tempfile::tempdir().unwrap();
+        let ordinary = std::fs::canonicalize(temp.path()).unwrap();
+        assert!(!is_installation_path(&ordinary));
     }
 }

@@ -55,12 +55,8 @@ struct ConsentState {
     read: HWND,
     write: HWND,
     delete: HWND,
-    approve: HWND,
-    reject: HWND,
     status: HWND,
     pending: Vec<AclRule>,
-    font: HFONT,
-    dpi: u32,
 }
 
 thread_local! {
@@ -218,12 +214,8 @@ unsafe fn create(data: ConsentPromptData) {
         read,
         write,
         delete,
-        approve,
-        reject,
         status,
         pending: Vec::new(),
-        font,
-        dpi,
     };
     CONSENT.with(|cell| {
         *cell.borrow_mut() = Some(state);
@@ -243,7 +235,6 @@ unsafe fn create(data: ConsentPromptData) {
         let _ = SetForegroundWindow(hwnd);
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(hwnd);
     }
-    let _ = (font, dpi);
 }
 
 fn refresh_rules() {
