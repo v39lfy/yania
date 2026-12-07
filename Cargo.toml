@@ -1,6 +1,6 @@
 [package]
 name = "yania"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94"
 description = "Native desktop Markdown knowledge base with an embedded incremental index and loopback MCP server"

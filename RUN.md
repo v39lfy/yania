@@ -28,7 +28,8 @@ Yania is one Rust binary (`yania`) containing:
 
 ### Windows **【需在 Windows 真机验证】**
 
-- Windows 10/11 x64.
+- Windows 10/11 x64; the Windows ARM64 release targets Windows 11 ARM64
+  (`aarch64-pc-windows-msvc`).
 - Rust 1.94+ with the MSVC toolchain: `rustup default stable-x86_64-pc-windows-msvc`.
 - Visual Studio 2022 Build Tools with “Desktop development with C++” (MSVC, Windows SDK,
   CMake/Ninja as required by the build scripts).
@@ -173,7 +174,7 @@ offline and reports “当前构建未启用更新检查”) checks GitHub Relea
 - Version comparison uses a self-contained SemVer parser (`v?MAJOR.MINOR.PATCH[-PRERELEASE]`);
   final releases sort above prereleases. Draft and prerelease GitHub releases are skipped.
 - The platform asset is matched exactly (`-macos-arm64.dmg`, `-macos-x86_64.dmg`,
-  `-windows-x86_64.msi`) and its `SHA256SUMS.txt` entry is fetched. Downloads stream to
+  `-windows-x86_64.msi`, `-windows-arm64.msi`) and its `SHA256SUMS.txt` entry is fetched. Downloads stream to
   `<cache_dir>/updates/<version>/<asset>.part`, hashing incrementally; the hash is compared in
   constant time before an atomic rename. A missing or mismatched checksum deletes the partial
   file — **an unverified file is never installed**. Cancelling also removes the partial file.
@@ -361,7 +362,10 @@ Per-Monitor V2 DPI. The ONNX runtime is statically linked with the local embedde
 `RUN.md` into `C:\Program Files\Yania` by default, creates a
 `Start > All Programs > Yania > Yania` shortcut, lets the user browse to another directory in the
 install wizard, upgrades in place via `MajorUpgrade`, and removes the installed files, shortcut,
-and empty start-menu folder on uninstall. Release builds use the Windows GUI subsystem
+and empty start-menu folder on uninstall. Two MSIs are published: `yania-<version>-windows-x86_64.msi`
+(`-arch x64`) for x64 Windows and `yania-<version>-windows-arm64.msi` (`-arch arm64`) for Windows 11
+ARM64, both built with the default `local-embedder` + `update-check` features. Release builds use
+the Windows GUI subsystem
 (`windows_subsystem = "windows"`), so the Start-menu shortcut opens the app with no console window;
 CLI subcommands run from a terminal re-attach to that terminal's console with `AttachConsole`.
 An “Open with Yania” file association can be added later. Code-sign the exe before distributing.
@@ -406,7 +410,9 @@ require anything on this development machine beyond `git`).
 - Matrix: `macos-latest` and `windows-latest`.
 - Steps: Rust + `rustfmt`, `protoc`, cargo cache, `cargo fmt --all -- --check`,
   `cargo check --all-targets --no-default-features --locked`,
-  `cargo test --no-default-features --locked`.
+  `cargo test --no-default-features --locked`. The workflow sets `CARGO_PROFILE_DEV_DEBUG: 0`
+  because full dev-profile debuginfo makes LLVM run out of memory while linking the
+  `lancedb`/`datafusion`/`windows` test binaries on the small Windows runner.
 - Purpose: on every push to `main`, verify the Win32 modules (`src/ui/windows/*`) and the full
   crate compile and pass tests on a **real Windows MSVC runner** — not just in the isolated
   type-check harness used on this development machine.
@@ -420,8 +426,9 @@ require anything on this development machine beyond `git`).
   | Leg | Runner | Target | Features | Notes |
   | --- | --- | --- | --- | --- |
   | macOS Apple Silicon | `macos-latest` | `aarch64-apple-darwin` | default (`local-embedder`) | `.dmg` with ad-hoc-signed `Yania.app` and an `/Applications` shortcut |
-  | macOS Intel | `macos-latest` | `x86_64-apple-darwin` | `--no-default-features --features remote-embedder` | remote `/v1/embeddings` service instead of the embedded ONNX embedder (see note below); `.dmg` |
-  | Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | default (`local-embedder`) | `.msi` (WiX v5) installing to `C:\Program Files\Yania` with a Start menu shortcut |
+  | macOS Intel | `macos-latest` | `x86_64-apple-darwin` | `--no-default-features --features remote-embedder,update-check` | remote `/v1/embeddings` service instead of the embedded ONNX embedder (see note below); `.dmg` |
+  | Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | default (`local-embedder`, `update-check`) | `.msi` (WiX v5, `-arch x64`) installing to `C:\Program Files\Yania` with a Start menu shortcut |
+  | Windows ARM64 | `windows-11-arm` | `aarch64-pc-windows-msvc` | default (`local-embedder`, `update-check`) | `.msi` (WiX v5, `-arch arm64`) for Windows 11 ARM64; native compile verified on real hardware. `protoc` is downloaded directly because `arduino/setup-protoc` has no ARM64 runner mapping |
 
   `ort-sys` (used by `fastembed`) ships no prebuilt `x86_64-apple-darwin` binaries — the
   `x64-osx` static link would require a from-source ONNX Runtime build. The macOS Intel bundle is
@@ -436,21 +443,22 @@ require anything on this development machine beyond `git`).
   - `yania-<version>-macos-arm64.dmg` — ad-hoc-signed `Yania.app` plus an `/Applications` shortcut (see `.github/scripts/package-macos-app.sh`)
   - `yania-<version>-macos-x86_64.dmg` — same disk image, `remote-embedder` build
   - `yania-<version>-windows-x86_64.msi` — WiX v5 installer (`build/yania.wxs`) with `yania.exe` + `config.example.toml` + `RUN.md`, defaulting to `C:\Program Files\Yania`
+  - `yania-<version>-windows-arm64.msi` — the same WiX v5 installer built with `-arch arm64` for Windows 11 ARM64
   - `SHA256SUMS.txt` — checksums for every `.dmg` and `.msi`
 
 ### Cutting a release
 
 ```bash
 # Cargo.toml [package].version must match the tag without `v`; the workflow fails otherwise.
-git tag v0.1.0           # pick a meaningful version (or v0.1.0-rc.1 for a prerelease)
-git push origin v0.1.0
+git tag v0.2.0           # pick a meaningful version (or v0.2.0-rc.1 for a prerelease)
+git push origin v0.2.0
 ```
 
 The Release workflow verifies that the `v*` tag equals `Cargo.toml`'s `[package].version` before
 building, so the version embedded by `env!("CARGO_PKG_VERSION")` and used by the in-app updater
-always matches the published release. It then builds the three legs, attaches the two `.dmg`
-images, the `.msi` installer and `SHA256SUMS.txt` to a GitHub Release, and generates release notes.
-**Prereleases:** if the tag contains a `-` (e.g. `v0.1.0-rc.1`, `v0.1.0-beta.1`), the Release is
+always matches the published release. It then builds the four legs, attaches the two `.dmg`
+images, the two `.msi` installers and `SHA256SUMS.txt` to a GitHub Release, and generates release notes.
+**Prereleases:** if the tag contains a `-` (e.g. `v0.2.0-rc.1`, `v0.2.0-beta.1`), the Release is
 automatically marked as a prerelease.
 
 To try the workflow without publishing a Release, run it manually from the **Actions** tab

@@ -38,14 +38,22 @@ jobs:
             # embedded ONNX embedder is unavailable on Intel. Enable `remote-embedder`
             # instead so the Intel build can use a remote OpenAI-compatible /v1/embeddings
             # service; without any embedder, opening a real workspace errors out.
-            features: '--no-default-features --features remote-embedder'
+            features: '--no-default-features --features remote-embedder,update-check'
             artifact-suffix: macos-x86_64
           - name: windows-x86_64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows
+            wix-arch: x64
             features: ''
             artifact-suffix: windows-x86_64
+          - name: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            platform: windows
+            wix-arch: arm64
+            features: ''
+            artifact-suffix: windows-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -56,9 +64,25 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install protoc
+        if: matrix.name != 'windows-arm64'
         uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install protoc (Windows ARM64)
+        if: matrix.name == 'windows-arm64'
+        shell: pwsh
+        run: |
+          # arduino/setup-protoc has no windows-arm64 mapping and Google publishes no
+          # ARM64 protoc archive. The official win64 build runs unchanged on Windows 11
+          # ARM64 through Prism emulation, so download it directly and put it on PATH.
+          $url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-win64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "protoc.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "protoc"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Join-Path $dest "bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $dest "bin\protoc.exe") --version
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -109,14 +133,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           wix build build/yania.wxs `
             -ext WixToolset.UI.wixext `
-            -arch x64 `
+            -arch ${{ matrix.wix-arch }} `
             -d ProductVersion=$msiVersion `
             -d BinaryPath="target/${{ matrix.target }}/release/yania.exe" `
             -d ConfigPath="config.example.toml" `
             -d RunDocPath="RUN.md" `
             -d IconPath="assets/yania.ico" `
             -d LicenseRtf="build/license.rtf" `
-            -o "dist/yania-$version-windows-x86_64.msi"
+            -o "dist/yania-$version-${{ matrix.artifact-suffix }}.msi"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

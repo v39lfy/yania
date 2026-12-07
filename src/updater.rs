@@ -1230,17 +1230,35 @@ mod tests {
         use hyper_util::rt::TokioIo;
         use serde_json::json;
         use std::net::SocketAddr;
+        use std::sync::LazyLock;
         use tokio::net::TcpListener;
 
         const PAYLOAD: &[u8] = b"yania-update-payload-v0.2.0";
+
+        /// The mock server advertises a release one patch above the build under test, so
+        /// the update-check tests stay valid whenever `Cargo.toml`'s version is bumped.
+        fn mock_version() -> String {
+            let current = current_version_string();
+            let mut parts = current.split('.');
+            let major = parts.next().unwrap_or("0");
+            let minor = parts.next().unwrap_or("0");
+            let patch = parts.next().unwrap_or("0").split('-').next().unwrap_or("0");
+            let patch: u64 = patch.parse().unwrap_or(0);
+            format!("{major}.{minor}.{}", patch + 1)
+        }
+
         // The update checker only accepts the asset matching the host target, so the mock
         // release has to advertise the platform's real artifact name.
-        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-        const ASSET: &str = "yania-0.2.0-windows-arm64.msi";
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        const ASSET: &str = "yania-0.2.0-windows-x86_64.msi";
-        #[cfg(not(target_os = "windows"))]
-        const ASSET: &str = "yania-0.2.0-macos-arm64.dmg";
+        static ASSET: LazyLock<String> = LazyLock::new(|| {
+            let name = if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+                "windows-arm64.msi"
+            } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+                "windows-x86_64.msi"
+            } else {
+                "macos-arm64.dmg"
+            };
+            format!("yania-{}-{name}", mock_version())
+        });
 
         fn full(
             status: StatusCode,
@@ -1322,21 +1340,22 @@ mod tests {
             };
             let sums = match mode {
                 "missing-sums" => format!("{}  some-other-file.dmg\n", test_sha256(payload)),
-                _ => format!("{hash}  {ASSET}\n"),
+                _ => format!("{hash}  {}\n", ASSET.as_str()),
             };
             let response = match path.as_str() {
                 p if p.ends_with("/releases/latest") => {
+                    let version = mock_version();
                     let body = json!({
-                        "tag_name": "v0.2.0",
-                        "name": "Yania 0.2.0",
+                        "tag_name": format!("v{version}"),
+                        "name": format!("Yania {version}"),
                         "body": "release notes",
                         "draft": false,
                         "prerelease": false,
                         "published_at": "2026-01-01T00:00:00Z",
                         "assets": [
                             {
-                                "name": ASSET,
-                                "browser_download_url": format!("{base}/download/{ASSET}"),
+                                "name": ASSET.as_str(),
+                                "browser_download_url": format!("{base}/download/{}", ASSET.as_str()),
                                 "size": payload.len(),
                             },
                             {
@@ -1350,7 +1369,7 @@ mod tests {
                     full(StatusCode::OK, body)
                 }
                 "/download/SHA256SUMS.txt" => full(StatusCode::OK, sums.into_bytes()),
-                p if p == format!("/download/{ASSET}") => {
+                p if p == format!("/download/{}", ASSET.as_str()) => {
                     if mode == "slow" {
                         Response::builder()
                             .status(StatusCode::OK)
@@ -1394,13 +1413,14 @@ mod tests {
         }
 
         fn update_info(mock: &Mock) -> UpdateInfo {
+            let version = mock_version();
             UpdateInfo {
-                version: "0.2.0".into(),
+                version: version.clone(),
                 current_version: "0.1.0".into(),
-                release_name: "Yania 0.2.0".into(),
+                release_name: format!("Yania {version}"),
                 notes: "release notes".into(),
-                asset_name: ASSET.into(),
-                download_url: format!("http://{}/download/{ASSET}", mock.addr),
+                asset_name: ASSET.clone(),
+                download_url: format!("http://{}/download/{}", mock.addr, ASSET.as_str()),
                 sha256_url: Some(format!("http://{}/download/SHA256SUMS.txt", mock.addr)),
                 asset_size: Some(PAYLOAD.len() as u64),
                 published_at: None,
@@ -1416,9 +1436,9 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("a newer release is detected");
-            assert_eq!(info.version, "0.2.0");
+            assert_eq!(info.version, mock_version());
             assert_eq!(info.current_version, current_version_string());
-            assert_eq!(info.asset_name, ASSET);
+            assert_eq!(info.asset_name, *ASSET);
             assert!(info.sha256_url.is_some());
 
             let temp = tempfile::tempdir().unwrap();
@@ -1434,7 +1454,11 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), PAYLOAD);
-            assert!(!path.with_file_name(format!("{ASSET}.part")).exists());
+            assert!(
+                !path
+                    .with_file_name(format!("{}.part", ASSET.as_str()))
+                    .exists()
+            );
             assert!(
                 !progress.lock().unwrap().is_empty(),
                 "streaming reports progress"
@@ -1485,9 +1509,9 @@ mod tests {
             .await
             .unwrap_err();
             assert!(matches!(err, UpdateError::ChecksumMismatch), "{err}");
-            let dir = temp.path().join("0.2.0");
-            assert!(!dir.join(format!("{ASSET}.part")).exists());
-            assert!(!dir.join(ASSET).exists());
+            let dir = temp.path().join(mock_version());
+            assert!(!dir.join(format!("{}.part", ASSET.as_str())).exists());
+            assert!(!dir.join(ASSET.as_str()).exists());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1521,7 +1545,10 @@ mod tests {
 
             // Wait until the `.part` file exists, then cancel while the server is still holding
             // the body back.
-            let part = temp.path().join("0.2.0").join(format!("{ASSET}.part"));
+            let part = temp
+                .path()
+                .join(mock_version())
+                .join(format!("{}.part", ASSET.as_str()));
             for _ in 0..100 {
                 if part.exists() {
                     break;
@@ -1541,11 +1568,11 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             for route in ["redirect-evil", "redirect-http-github"] {
                 let info = UpdateInfo {
-                    version: "0.2.0".into(),
+                    version: mock_version(),
                     current_version: "0.1.0".into(),
                     release_name: String::new(),
                     notes: String::new(),
-                    asset_name: ASSET.into(),
+                    asset_name: ASSET.clone(),
                     download_url: format!("http://{}/{route}", mock.addr),
                     sha256_url: Some(format!("http://{}/download/SHA256SUMS.txt", mock.addr)),
                     asset_size: None,

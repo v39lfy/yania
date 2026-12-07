@@ -4,11 +4,11 @@
 
   Built by .github/workflows/release.yml with:
     wix build build/yania.wxs `
-      -ext WixToolset.UI.wixext -arch x64 `
+      -ext WixToolset.UI.wixext -arch <x64|arm64> `
       -d ProductVersion=<major.minor.patch> `
       -d BinaryPath=<path to yania.exe> -d ConfigPath=config.example.toml `
       -d RunDocPath=RUN.md -d IconPath=assets/yania.ico `
-      -d LicenseRtf=build/license.rtf -o dist/yania-<version>-windows-x86_64.msi
+      -d LicenseRtf=build/license.rtf -o dist/yania-<version>-windows-<x86_64|arm64>.msi
 
   Installer facts:
     * Default install directory: C:\Program Files\Yania (ProgramFiles64Folder).

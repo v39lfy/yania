@@ -18,6 +18,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The dev profile defaults to `-C debuginfo=2`; compiling the lancedb/datafusion/windows
+  # test binaries with full debug info exhausts LLVM's memory on the 2-core/7 GB Windows
+  # runner (`rustc-LLVM ERROR: out of memory`). Dropping debuginfo changes nothing about
+  # what `cargo test` exercises, but cuts the LLVM memory peak and cache size sharply.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   check:
